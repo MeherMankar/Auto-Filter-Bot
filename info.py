@@ -173,10 +173,10 @@ if 'DYNO' in environ:
 else:
     ON_HEROKU = False
 HAS_SSL = bool(getenv('HAS_SSL', False))
-if HAS_SSL:
+if HAS_SSL or getenv('FQDN'):
     URL = "https://{}/".format(FQDN)
 else:
-    URL = "http://{}/".format(FQDN)
+    URL = "http://{}:{}/".format(FQDN, PORT)
 
 
 REACTIONS = ["🤝", "😇", "🤗", "😍", "👍", "🎅", "😐", "🥰", "🤩", "😱", "🤣", "😘", "👏", "😛", "😈", "🎉", "⚡️", "🫡", "🤓", "😎", "🏆", "🔥", "🤭", "🌚", "🆒", "👻", "😁"]
