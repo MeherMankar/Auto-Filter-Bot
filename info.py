@@ -3,6 +3,13 @@ import os
 from os import environ, getenv
 from Script import script
 
+# Load environment variables from .env file
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 id_pattern = re.compile(r'^.\d+$')
 
 def is_enabled(value, default):
@@ -13,6 +20,14 @@ def is_enabled(value, default):
     else:
         return default
 
+
+# Required environment variables check
+required_vars = ['API_ID', 'API_HASH', 'BOT_TOKEN', 'DATABASE_URI', 'ADMINS', 'CHANNELS', 'LOG_CHANNEL', 'BIN_CHANNEL']
+missing_vars = [var for var in required_vars if not environ.get(var)]
+if missing_vars:
+    print(f"❌ Missing required environment variables: {', '.join(missing_vars)}")
+    print("Please check your .env file and fill in all required values.")
+    exit(1)
 
 SESSION = environ.get('SESSION', 'media_search')
 API_ID = int(environ.get('API_ID'))
@@ -59,8 +74,8 @@ AUTH_CHANNEL = environ.get("AUTH_CHANNEL")
 AUTH_REQ_CHANNEL = environ.get('AUTH_REQ_CHANNEL')
 
 IS_VERIFY = is_enabled(environ.get('IS_VERIFY', 'False'), False)
-LOG_VR_CHANNEL = int(environ.get('LOG_VR_CHANNEL'))
-LOG_API_CHANNEL = int(environ.get('LOG_API_CHANNEL'))
+LOG_VR_CHANNEL = int(environ.get('LOG_VR_CHANNEL')) if environ.get('LOG_VR_CHANNEL') else None
+LOG_API_CHANNEL = int(environ.get('LOG_API_CHANNEL')) if environ.get('LOG_API_CHANNEL') else None
 VERIFY_IMG = environ.get("VERIFY_IMG")
 
 TUTORIAL = environ.get("TUTORIAL")
@@ -117,7 +132,7 @@ IGNORE_WORDS = (list(os.environ.get("IGNORE_WORDS").split(",")) if os.environ.ge
     "fullepisode", "please", "plz", "send", "link", "dabbed", "dubbed", "season",
 ])
 
-BAD_WORDS = [
+BAD_WORDS = (list(os.environ.get("BAD_WORDS").split(",")) if os.environ.get("BAD_WORDS") else [
     "Hdhub4u", "cinevood", "skymoviedHD", "skymovieshd", "filmyzilla", "filmywap", 
     "filmyhit", "moviesda", "tamilyogi", "isaimini", "tamilrockers", "tamilblasters",
     "mkvmoviespoint", "mkvcinemas", "bolly4u", "9xmovies", "worldfree4u", "khatrimaza",
@@ -129,7 +144,7 @@ BAD_WORDS = [
     "torrenting", "galaxyrg", "galaxtyy", "cpg", "propers", "remux", "webrip", "hdtv",
     "official", "original", "dubbed", "dual audio", "multi audio", "hq", "hdrip",
     "predvd", "dvdscr", "hdts", "camrip", "hdcam", "hdrip", "brrip", "bdrip",
-]
+])
 
 LANGUAGES = ["malayalam", "", "tamil", "", "english", "", "hindi", "", "telugu", "", "kannada", "", "gujarati", "", "marathi", "", "punjabi", ""]
 QUALITIES = ["360P", "", "480P", "", "720P", "", "1080P", "", "1440P", "", "2160P", ""]
