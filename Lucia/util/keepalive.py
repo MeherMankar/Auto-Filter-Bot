@@ -10,6 +10,10 @@ async def ping_server():
     while True:
         await asyncio.sleep(sleep_time)
         try:
+            # Skip ping if PING_INTERVAL is 0 or URL is not properly set
+            if PING_INTERVAL == 0 or not URL or URL.startswith('https://https'):
+                continue
+                
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=10)
             ) as session:
@@ -17,5 +21,5 @@ async def ping_server():
                     LOGGER.info("Pinged server with response: {}".format(resp.status))
         except TimeoutError:
             LOGGER.error("Couldn't connect to the site URL..!")
-        except Exception:
-            traceback.print_exc()
+        except Exception as e:
+            LOGGER.error(f"❌ Exception During Ping: {str(e)}")
