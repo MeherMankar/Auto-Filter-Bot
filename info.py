@@ -173,10 +173,11 @@ if 'DYNO' in environ:
 else:
     ON_HEROKU = False
 HAS_SSL = bool(getenv('HAS_SSL', False))
-if HAS_SSL or getenv('FQDN'):
-    URL = "https://{}/".format(FQDN)
+# URL construction for Koyeb
+if getenv('FQDN'):
+    URL = f"https://{getenv('FQDN')}/"
 else:
-    URL = "http://{}:{}/".format(FQDN, PORT)
+    URL = f"http://{BIND_ADRESS}:{PORT}/"
 
 
 REACTIONS = ["🤝", "😇", "🤗", "😍", "👍", "🎅", "😐", "🥰", "🤩", "😱", "🤣", "😘", "👏", "😛", "😈", "🎉", "⚡️", "🫡", "🤓", "😎", "🏆", "🔥", "🤭", "🌚", "🆒", "👻", "😁"]
