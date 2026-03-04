@@ -25,7 +25,8 @@ async def ping_server():
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=10)
             ) as session:
-                async with session.get(URL) as resp:
+                ping_url = URL if URL.startswith('http') else f"https://{URL}"
+                async with session.get(ping_url) as resp:
                     LOGGER.info("Pinged server with response: {}".format(resp.status))
         except TimeoutError:
             LOGGER.error("Couldn't connect to the site URL..!")
