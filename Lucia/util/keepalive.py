@@ -10,8 +10,16 @@ async def ping_server():
     while True:
         await asyncio.sleep(sleep_time)
         try:
-            # Skip ping if PING_INTERVAL is 0 or URL is not properly set
-            if PING_INTERVAL == 0 or not URL or URL.startswith('https://https'):
+            # Skip ping if PING_INTERVAL is 0
+            if PING_INTERVAL == 0:
+                continue
+                
+            # Debug URL
+            LOGGER.info(f"Ping URL: {URL}")
+            
+            # Skip if URL is malformed
+            if not URL or 'https://' not in URL or URL.count('https://') > 1:
+                LOGGER.error(f"Malformed URL detected: {URL}")
                 continue
                 
             async with aiohttp.ClientSession(

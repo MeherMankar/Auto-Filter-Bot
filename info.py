@@ -175,9 +175,9 @@ else:
 HAS_SSL = bool(getenv('HAS_SSL', False))
 # URL construction for Koyeb
 if getenv('FQDN'):
-    URL = f"https://{getenv('FQDN')}/"
+    URL = f"https://{getenv('FQDN')}"
 else:
-    URL = f"http://{BIND_ADRESS}:{PORT}/"
+    URL = f"http://{BIND_ADRESS}:{PORT}"
 
 
 REACTIONS = ["🤝", "😇", "🤗", "😍", "👍", "🎅", "😐", "🥰", "🤩", "😱", "🤣", "😘", "👏", "😛", "😈", "🎉", "⚡️", "🫡", "🤓", "😎", "🏆", "🔥", "🤭", "🌚", "🆒", "👻", "😁"]
