@@ -1,14 +1,29 @@
-.pyc
-.LOG
+# ── Environment & secrets ────────────────────────────────────────────────────
 .env
+
+# ── Python bytecode ──────────────────────────────────────────────────────────
 __pycache__/
-*.pyc
+*.py[cod]
 *.pyo
 *.pyd
+*.pyc
 .Python
+
+# ── Pyrogram / wzgram session files ──────────────────────────────────────────
+*.session
+*.session-shm
+*.session-wal
+
+# ── Logs ─────────────────────────────────────────────────────────────────────
+*.log
+*.LOG
+log.txt
+bot_run.log
+
+# ── Build / packaging artifacts ──────────────────────────────────────────────
 build/
-develop-eggs/
 dist/
+develop-eggs/
 downloads/
 eggs/
 .eggs/
@@ -19,5 +34,36 @@ sdist/
 var/
 wheels/
 *.egg-info/
-.installed.cfg
 *.egg
+.installed.cfg
+MANIFEST
+
+# ── Virtual environments ──────────────────────────────────────────────────────
+venv/
+.venv/
+env/
+ENV/
+.env/
+
+# ── IDE / editor ─────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ── Testing ──────────────────────────────────────────────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+
+# ── Misc runtime files ───────────────────────────────────────────────────────
+*.pid
+*.sock
+usersplan.txt
+migrate_part_groups.log
+temp_cdn/
+storage/

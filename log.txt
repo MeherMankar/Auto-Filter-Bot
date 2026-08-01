@@ -1,5 +1,0 @@
-[04-Mar-26 12:52:56 PM] [INFO] - Initializing Your Bot!
-[04-Mar-26 12:53:14 PM] [INFO] - No additional clients found, using default client
-[04-Mar-26 12:53:16 PM] [INFO] - Single DB Mode On! Files Will Be Saved In First Database
-[04-Mar-26 12:53:16 PM] [INFO] - MoviesEmpireBot with Pyrofork v2.3.69 (Layer 220) started on @MoviesEmpireR0bot.
-[04-Mar-26 12:53:32 PM] [INFO] - Stop signal received (SIGINT). Exiting...
