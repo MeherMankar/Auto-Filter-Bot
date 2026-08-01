@@ -434,7 +434,26 @@ async def _fetch_poster_bytes(url: str) -> Optional[bytes]:
 
 async def _build_preview_caption(meta: Optional[dict], file_name: str) -> str:
     if not meta:
-        return f"<b>🎬 {clean_filename(file_name)}</b>"
+        from file_parser import parse_file
+        m = parse_file(file_name)
+        return f"<b>🎬 {m.clean_title or clean_filename(file_name)}</b>\n<code>{m.badge()}</code>" if m.badge() else f"<b>🎬 {clean_filename(file_name)}</b>"
+
+    from file_parser import parse_file
+    # Re-parse from stored fields or raw filename for badge
+    parsed = parse_file(f"{file_name} {meta.get('quality','') or ''} {meta.get('source','') or ''}")
+    # Prefer stored parsed fields over re-parsing
+    quality  = meta.get("quality")  or parsed.quality  or ""
+    source   = meta.get("source")   or parsed.source   or ""
+    platform = meta.get("platform") or parsed.platform or ""
+    codec    = meta.get("codec")    or parsed.codec    or ""
+    hdr      = meta.get("hdr")      or parsed.hdr      or ""
+    season   = meta.get("season")
+    ep_start = meta.get("ep_start")
+    ep_end   = meta.get("ep_end")
+    combined = meta.get("is_combined", False)
+    langs    = meta.get("languages") or parsed.languages or []
+    is_multi = meta.get("is_multi",   parsed.is_multi)
+    has_esub = meta.get("has_esub",   parsed.has_esub)
 
     title    = meta.get("title") or clean_filename(file_name)
     year     = meta.get("year", "")
@@ -444,14 +463,44 @@ async def _build_preview_caption(meta: Optional[dict], file_name: str) -> str:
     overview = (meta.get("overview") or "")[:200]
     cat      = CATEGORY_LABELS.get(meta.get("category", "other"), "🎞️ Other")
 
+    # Series tag
+    series_parts = []
+    if season:
+        series_parts.append(f"S{int(season):02d}")
+    if combined:
+        series_parts.append("COMBINED" if not ep_start else
+            f"E{int(ep_start):02d}-E{int(ep_end or ep_start):02d} [ALL]")
+    elif ep_start:
+        ep_str = f"E{int(ep_start):02d}"
+        if ep_end and ep_end != ep_start:
+            ep_str += f"-E{int(ep_end):02d}"
+        series_parts.append(ep_str)
+    series_tag = " ".join(series_parts)
+
+    # Language string
+    if is_multi:
+        lang_str = "Multi Audio"
+    elif langs:
+        lang_str = " + ".join(langs[:3])
+    else:
+        lang_str = ""
+
+    # Tech badge line
+    tech_parts = [p for p in [quality, " ".join(filter(None,[platform, source])), lang_str, series_tag, " ".join(filter(None,[hdr, codec]))] if p]
+    tech_line = " | ".join(tech_parts)
+
     lines = [f"<b>🎬 {title}</b>  <code>({year})</code>" if year else f"<b>🎬 {title}</b>"]
+    if tech_line:
+        lines.append(f"<code>{tech_line}</code>")
     if rating:
-        lines.append(f"⭐ IMDb: <b>{rating}</b>")
+        lines.append(f"⭐ <b>{rating}</b>/10")
     if genres:
         lines.append(f"🎭 {genres}")
     if director:
-        lines.append(f"🎬 Director: {director}")
+        lines.append(f"🎬 Dir: {director}")
     lines.append(f"📂 {cat}")
+    if has_esub:
+        lines.append("💬 ESub")
     if overview:
         lines.append(f"\n<i>{overview}…</i>")
     return "\n".join(lines)

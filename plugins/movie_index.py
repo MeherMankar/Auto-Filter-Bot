@@ -87,13 +87,28 @@ async def enrich_file(file_id: str, file_name: str, file_size: int,
     Called from channel.py after save_file() succeeds.
     """
     try:
-        text  = f"{file_name} {caption or ''}"
-        title = _extract_base_title(file_name)
-        year_match = _YEAR_RE.search(caption or file_name)
-        year  = year_match.group(0) if year_match else None
+        from file_parser import parse_file
 
+        text  = f"{file_name} {caption or ''}"
+        meta  = parse_file(text)
+
+        title    = meta.clean_title or _extract_base_title(file_name)
+        year     = meta.year
         category = auto_categorize(text)
-        tags     = _extract_tags_from_text(text)
+
+        # Build tags from parser + our heuristic extractor
+        tags = _extract_tags_from_text(text)
+        if meta.quality:
+            tags.append(meta.quality.lower())
+        if meta.hdr:
+            tags.append(meta.hdr.lower().replace(" ", "_"))
+        if meta.codec:
+            tags.append(meta.codec.lower().split()[0])
+        if meta.source:
+            tags.append(meta.source.lower().replace("-", ""))
+        for lang in meta.languages:
+            tags.append(lang.lower())
+        tags = list(dict.fromkeys(tags))[:10]  # dedupe, max 10
 
         # ── TMDB fetch ────────────────────────────────────────────────────────
         tmdb = None
@@ -103,19 +118,34 @@ async def enrich_file(file_id: str, file_name: str, file_size: int,
             except Exception as e:
                 LOGGER.warning(f"enrich TMDB fetch error for '{title}': {e}")
 
-        meta: dict = {
+        # Build the DB document (rename to avoid shadowing FileMeta `meta`)
+        doc: dict = {
             "file_id":    file_id,
             "file_name":  file_name,
             "file_size":  file_size,
             "category":   category,
             "tags":       tags,
             "title":      title,
+            # parsed fields from file_parser
+            "quality":    meta.quality,
+            "hdr":        meta.hdr,
+            "codec":      meta.codec,
+            "source":     meta.source,
+            "platform":   meta.platform,
+            "languages":  meta.languages,
+            "is_multi":   meta.is_multi,
+            "season":     meta.season,
+            "ep_start":   meta.ep_start,
+            "ep_end":     meta.ep_end,
+            "is_combined":meta.is_combined,
+            "has_esub":   meta.has_esub,
+            "year":       meta.year,
         }
 
         if tmdb:
             raw_genres = tmdb.get("genres", [])
             genres = [g if isinstance(g, str) else g.get("name", "") for g in raw_genres]
-            meta.update({
+            doc.update({
                 "director": tmdb.get("director", ""),
                 "cast":     [a if isinstance(a, str) else a.get("name", "") for a in (tmdb.get("cast") or [])[:5]],
                 "genres":   genres,
@@ -125,13 +155,12 @@ async def enrich_file(file_id: str, file_name: str, file_size: int,
                 "poster":   tmdb.get("poster_url", ""),
                 "overview": (tmdb.get("overview", "") or "")[:300],
             })
-            # add genre names as additional tags
             for g in genres[:3]:
                 slug = g.lower().replace(" ", "_")
-                if slug not in meta["tags"]:
-                    meta["tags"].append(slug)
+                if slug not in doc["tags"]:
+                    doc["tags"].append(slug)
 
-        await upsert_movie_meta(file_id, meta)
+        await upsert_movie_meta(file_id, doc)
 
         # ── Part-group detection ──────────────────────────────────────────────
         part_num = _extract_part_number(file_name)

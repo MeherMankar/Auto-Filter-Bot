@@ -151,9 +151,17 @@ async def generic_filter_handler(client, query, key, offset, search_query):
     req = query.from_user.id
     btn = []
     if settings.get('button'):
+        from file_parser import parse_file
         for file in files:
+            meta = parse_file(f"{file.file_name or ''} {getattr(file, 'caption', '') or ''}")
+            badge = meta.badge()
+            label = f"{silent_size(file.file_size)}"
+            if badge:
+                label += f" | {badge}"
+            else:
+                label += f" | {extract_tag(file.file_name)} {clean_filename(file.file_name)}"
             btn.append([InlineKeyboardButton(
-                text=f"{silent_size(file.file_size)} | {extract_tag(file.file_name)} {clean_filename(file.file_name)}",
+                text=label[:64],
                 callback_data=f'file#{file.file_id}'
             )])
     btn.insert(0, [
@@ -879,9 +887,17 @@ async def auto_filter(client, msg, spoll=False):
     btn = []
     
     if settings.get('button'):
+        from file_parser import parse_file
         for file in files:
+            meta = parse_file(f"{file.file_name or ''} {getattr(file, 'caption', '') or ''}")
+            badge = meta.badge()
+            label = f"{silent_size(file.file_size)}"
+            if badge:
+                label += f" | {badge}"
+            else:
+                label += f" | {extract_tag(file.file_name)} {clean_filename(file.file_name)}"
             btn.append([InlineKeyboardButton(
-                text=f"{silent_size(file.file_size)} | {extract_tag(file.file_name)} {clean_filename(file.file_name)}",
+                text=label[:64],
                 callback_data=f'file#{file.file_id}'
             )])
     
