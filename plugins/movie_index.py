@@ -1,0 +1,150 @@
+"""
+movie_index.py — Auto-enrichment of indexed media files.
+
+When a file is saved into the database (via channel.py), this module:
+  1. Auto-categorizes it using movie keyword map.
+  2. Extracts tags from filename/caption.
+  3. Fetches TMDB metadata (director, cast, genres) if available.
+  4. Detects multi-part movies and registers part groups.
+  5. Awards the bot owner / indexing user with credits.
+
+This runs as a background post-processing task, not blocking the index flow.
+"""
+
+from __future__ import annotations
+
+import re
+import asyncio
+from typing import Optional, List
+
+from pyrogram import Client, filters
+from pyrogram.types import Message
+
+from info import ADMINS, CHANNELS, LOG_CHANNEL, MOVIE_UPDATE_CHANNEL
+from utils import clean_filename, fetch_tmdb_data, temp
+from database.movie_db import (
+    upsert_movie_meta,
+    register_part_group,
+    auto_categorize,
+    add_credits,
+    CREDITS_PER_INDEX,
+)
+from logging_helper import LOGGER
+
+# ── Part-detection regex ──────────────────────────────────────────────────────
+_PART_RE = re.compile(
+    r'(?i)(?:part|pt|cd|disc|disk)[.\s_-]*(\d{1,2})\b'
+    r'|(?:\bpart\b|\bpt\b|\bcd\b)(\d{1,2})\b',
+    re.IGNORECASE,
+)
+_YEAR_RE  = re.compile(r'\b(19|20)\d{2}\b')
+
+
+def _extract_tags_from_text(text: str) -> List[str]:
+    """Heuristically extract tags from a movie filename or caption."""
+    text_lower = text.lower()
+    tag_keywords = {
+        # quality
+        "4k", "2160p", "1080p", "720p", "480p", "hdrip", "webrip", "bluray",
+        "blu-ray", "bdrip", "dvdrip", "web-dl", "hdts", "camrip", "predvd",
+        # audio
+        "dual audio", "multi audio", "hindi dubbed", "tamil dubbed",
+        "english dubbed", "dolby", "dts", "aac",
+        # extras
+        "extended", "director's cut", "uncut", "theatrical",
+        "remastered", "restored",
+    }
+    found = []
+    for kw in tag_keywords:
+        if kw in text_lower:
+            found.append(kw.replace(" ", "_"))
+    return found[:8]
+
+
+def _extract_part_number(filename: str) -> Optional[int]:
+    m = _PART_RE.search(filename)
+    if m:
+        return int(m.group(1) or m.group(2))
+    return None
+
+
+def _extract_base_title(filename: str) -> str:
+    """Strip year, quality, part info and return cleaned title."""
+    name = clean_filename(filename)
+    # remove year
+    name = _YEAR_RE.sub("", name)
+    # remove part indicator
+    name = _PART_RE.sub("", name)
+    # remove quality labels
+    name = re.sub(r'\b(4k|2160p|1080p|720p|480p|hdrip|webrip|bluray|web-dl|dvdrip|bdrip|hdts|camrip)\b', "", name, flags=re.IGNORECASE)
+    return re.sub(r'\s{2,}', ' ', name).strip()
+
+
+async def enrich_file(file_id: str, file_name: str, file_size: int,
+                      caption: str = "", indexer_user_id: Optional[int] = None):
+    """
+    Background task: enrich a newly indexed file with metadata.
+    Called from channel.py after save_file() succeeds.
+    """
+    try:
+        text  = f"{file_name} {caption or ''}"
+        title = _extract_base_title(file_name)
+        year_match = _YEAR_RE.search(caption or file_name)
+        year  = year_match.group(0) if year_match else None
+
+        category = auto_categorize(text)
+        tags     = _extract_tags_from_text(text)
+
+        # ── TMDB fetch ────────────────────────────────────────────────────────
+        tmdb = None
+        if title:
+            try:
+                tmdb = await fetch_tmdb_data(title, year)
+            except Exception as e:
+                LOGGER.warning(f"enrich TMDB fetch error for '{title}': {e}")
+
+        meta: dict = {
+            "file_id":    file_id,
+            "file_name":  file_name,
+            "file_size":  file_size,
+            "category":   category,
+            "tags":       tags,
+            "title":      title,
+        }
+
+        if tmdb:
+            raw_genres = tmdb.get("genres", [])
+            genres = [g if isinstance(g, str) else g.get("name", "") for g in raw_genres]
+            meta.update({
+                "director": tmdb.get("director", ""),
+                "cast":     [a if isinstance(a, str) else a.get("name", "") for a in (tmdb.get("cast") or [])[:5]],
+                "genres":   genres,
+                "year":     tmdb.get("release_date", "")[:4] if tmdb.get("release_date") else year,
+                "rating":   tmdb.get("vote_average", ""),
+                "imdb_id":  tmdb.get("imdb_id", ""),
+                "poster":   tmdb.get("poster_url", ""),
+                "overview": (tmdb.get("overview", "") or "")[:300],
+            })
+            # add genre names as additional tags
+            for g in genres[:3]:
+                slug = g.lower().replace(" ", "_")
+                if slug not in meta["tags"]:
+                    meta["tags"].append(slug)
+
+        await upsert_movie_meta(file_id, meta)
+
+        # ── Part-group detection ──────────────────────────────────────────────
+        part_num = _extract_part_number(file_name)
+        if part_num is not None and title:
+            await register_part_group(title, [file_id])
+            LOGGER.info(f"Part {part_num} of '{title}' registered in group.")
+
+        # ── Credit the indexer ────────────────────────────────────────────────
+        if indexer_user_id:
+            await add_credits(indexer_user_id, CREDITS_PER_INDEX, reason="file_indexed")
+            LOGGER.info(f"Credited {CREDITS_PER_INDEX} credits to user {indexer_user_id} for indexing.")
+
+        LOGGER.info(f"Enriched file {file_id} | cat={category} | tags={tags[:3]}")
+
+    except Exception as e:
+        LOGGER.error(f"enrich_file error for {file_id}: {e}")

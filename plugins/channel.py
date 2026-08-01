@@ -60,9 +60,24 @@ async def media(bot, message):
     async with media_process_lock:
         try:
             success, silentxbotz = await save_file(media)
-            if success and silentxbotz == 1 and await get_status(bot.me.id):            
-                await send_movie_update(bot, file_name=media.file_name, caption=media.caption)
-                
+            if success and silentxbotz == 1:
+                if await get_status(bot.me.id):
+                    await send_movie_update(bot, file_name=media.file_name, caption=media.caption)
+                # ── ExplicitExchange-style enrichment ─────────────────────────
+                try:
+                    from plugins.movie_index import enrich_file
+                    from database.ia_filterdb import unpack_new_file_id
+                    file_id, _ = unpack_new_file_id(media.file_id)
+                    indexer_id = message.from_user.id if message.from_user else None
+                    asyncio.create_task(enrich_file(
+                        file_id=file_id,
+                        file_name=media.file_name or "",
+                        file_size=media.file_size or 0,
+                        caption=(media.caption.html if media.caption else "") or "",
+                        indexer_user_id=indexer_id,
+                    ))
+                except Exception as enrich_err:
+                    LOGGER.warning(f"Enrich task setup error: {enrich_err}")
         except Exception as e:
             LOGGER.error(f"Error while saving media or sending update: {e}")
             pass

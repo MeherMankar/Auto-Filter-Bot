@@ -128,6 +128,12 @@ async def SilentXBotz_start():
             LOGGER.info("Single DB Mode On! Files Will Be Saved In First Database")
     except Exception as e:
         LOGGER.error(f"Error ensuring indexes: {e}")
+    # ── ExplicitExchange-style movie metadata indexes ──────────────────────
+    try:
+        from database.movie_db import ensure_indexes as movie_ensure_indexes
+        await movie_ensure_indexes()
+    except Exception as e:
+        LOGGER.error(f"Error ensuring movie_db indexes: {e}")
     me = await SilentX.get_me()
     temp.ME = me.id
     temp.U_NAME = me.username

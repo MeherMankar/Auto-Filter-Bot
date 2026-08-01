@@ -95,8 +95,12 @@ async def start(client, message):
         buttons = [[
                     InlineKeyboardButton('+ ᴀᴅᴅ ᴍᴇ ᴛᴏ ʏᴏᴜʀ ɢʀᴏᴜᴘ +', url=f'http://telegram.me/{temp.U_NAME}?startgroup=true')
                 ],[
+                    InlineKeyboardButton('📂 ʙʀᴏᴡꜱᴇ', callback_data="movie_browse"),
                     InlineKeyboardButton('🧧 ᴛʀᴇɴᴅɪɴɢ', callback_data="topsearch"),
                     InlineKeyboardButton('🎟️ ᴜᴘɢʀᴀᴅᴇ', callback_data="premium"),
+                ],[
+                    InlineKeyboardButton('🎬 ɢᴇɴʀᴇꜱ', callback_data="movie_browse"),
+                    InlineKeyboardButton('🏷️ ᴛᴀɢꜱ', callback_data="movie_browse"),
                 ],[
                     InlineKeyboardButton('♻️ ᴅᴍᴄᴀ', callback_data='disclaimer'),
                     InlineKeyboardButton('👤 ᴀʙᴏᴜᴛ', callback_data='me')
@@ -112,7 +116,44 @@ async def start(client, message):
         )
         return
         
-    if message.command[1].startswith("reff_"):
+    # ── ExplicitExchange-style movie referral deep link ───────────────────
+    if len(message.command) == 2 and message.command[1].startswith("movieref_"):
+        try:
+            code    = message.command[1].split("movieref_", 1)[1]
+            new_uid = message.from_user.id
+            from database.movie_db import process_referral as movie_process_referral
+            referrer_id = await movie_process_referral(new_uid, code)
+            if referrer_id and referrer_id != new_uid:
+                try:
+                    await client.send_message(
+                        referrer_id,
+                        f"🎉 {message.from_user.mention} joined via your movie referral link!\n"
+                        f"<b>+20 credits</b> added to your balance.",
+                    )
+                except Exception:
+                    pass
+        except Exception as e:
+            LOGGER.error(f"movieref start error: {e}")
+        # Show normal welcome screen
+        buttons = [[
+                    InlineKeyboardButton('+ ᴀᴅᴅ ᴍᴇ ᴛᴏ ʏᴏᴜʀ ɢʀᴏᴜᴘ +', url=f'http://telegram.me/{temp.U_NAME}?startgroup=true')
+                ],[
+                    InlineKeyboardButton('📂 ʙʀᴏᴡꜱᴇ', callback_data="movie_browse"),
+                    InlineKeyboardButton('🧧 ᴛʀᴇɴᴅɪɴɢ', callback_data="topsearch"),
+                    InlineKeyboardButton('🎟️ ᴜᴘɢʀᴀᴅᴇ', callback_data="premium"),
+                ],[
+                    InlineKeyboardButton('♻️ ᴅᴍᴄᴀ', callback_data='disclaimer'),
+                    InlineKeyboardButton('👤 ᴀʙᴏᴜᴛ', callback_data='me')
+                ]]
+        await message.reply_photo(
+            photo=random.choice(PICS),
+            caption=script.START_TXT.format(message.from_user.mention, temp.U_NAME, temp.B_NAME),
+            reply_markup=InlineKeyboardMarkup(buttons),
+            parse_mode=enums.ParseMode.HTML,
+        )
+        return
+
+    if len(message.command) == 2 and message.command[1].startswith("reff_"):
         try:
             user_id = int(message.command[1].split("_")[1])
         except ValueError:
