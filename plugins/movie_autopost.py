@@ -1,0 +1,716 @@
+"""
+movie_autopost.py — ExplicitExchange-style auto-posting system for movies.
+
+Three subsystems:
+  1. /index <channel_link> [<category>] [skip <n>]
+       Any user (or admin) crawls a Telegram channel, saves every video/doc
+       to the DB, earns credits per file indexed.
+
+  2. Auto-poster background loop
+       Picks up to AUTO_POST_DAILY_LIMIT unposted movies per day, fetches
+       their poster/thumbnail, and posts a spoiler-style preview card to
+       MOVIE_UPDATE_CHANNEL with a "🎬 Get File" button.
+       Multi-part movies: one post per group; later parts just update the button.
+
+  3. /autopost [on|off|status]  (admin)
+       Toggle the auto-poster without restarting the bot.
+
+All Pyrogram, fully async.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import math
+import re
+import time
+from datetime import datetime, timezone, timedelta
+from typing import Optional
+
+import aiohttp
+from pyrogram import Client, filters
+from pyrogram.enums import ParseMode
+from pyrogram.errors import FloodWait
+from pyrogram.types import (
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    Message,
+    CallbackQuery,
+)
+
+from info import (
+    ADMINS, CHANNELS, LOG_CHANNEL,
+    MOVIE_UPDATE_CHANNEL,
+    PROTECT_CONTENT, AUTO_DELETE_TIME,
+    UPDATE_CHANNEL_LNK,
+)
+from utils import temp, clean_filename, get_size, fetch_tmdb_data, get_best_visual
+from database.ia_filterdb import save_file, Media, Media2, unpack_new_file_id
+from database.users_chats_db import db as users_db
+from database.movie_db import (
+    upsert_movie_meta, get_movie_meta,
+    auto_categorize, add_credits,
+    get_part_group, register_part_group,
+    CREDITS_PER_INDEX, CATEGORY_LABELS,
+)
+from logging_helper import LOGGER
+
+# ── Config ────────────────────────────────────────────────────────────────────
+AUTO_POST_DAILY_LIMIT  = 12          # max posts per day
+AUTO_POST_INTERVAL     = 86400 // AUTO_POST_DAILY_LIMIT   # seconds between posts
+INDEX_BATCH_SIZE       = 200         # messages per Telegram API call
+INDEX_EDIT_EVERY       = 10          # update progress msg every N batches
+DEFAULT_POSTER_URL     = "https://te.legra.ph/file/88d845b4f8a024a71465d.jpg"
+
+# ── Global state ──────────────────────────────────────────────────────────────
+_autopost_enabled: bool = True
+_autopost_task:    Optional[asyncio.Task] = None
+_index_lock        = asyncio.Lock()
+_cancel_index      = asyncio.Event()
+
+# Pending /index flows: {user_id: {...}}
+_pending: dict = {}
+_PENDING_TTL = 300
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Progress bar helper
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _bar(pct: float, n: int = 10) -> str:
+    filled = int(n * pct / 100)
+    return "█" * filled + "░" * (n - filled)
+
+
+def _htime(s: float) -> str:
+    s = int(s)
+    if s < 60:   return f"{s}s"
+    m, s = divmod(s, 60)
+    h, m = divmod(m, 60)
+    return f"{h}h {m}m {s}s" if h else f"{m}m {s}s"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# /index command
+# ═══════════════════════════════════════════════════════════════════════════════
+
+_LINK_RE = re.compile(
+    r"(?:https?://)?t\.me/(?:c/)?([a-zA-Z0-9_]+|\d+)(?:/(\d+))?(?:/(\d+))?"
+)
+
+VALID_CATS = set(CATEGORY_LABELS.keys())
+
+
+@Client.on_message(filters.command("index") & filters.incoming)
+async def cmd_index(client: Client, message: Message):
+    args = message.command[1:]
+
+    if not args:
+        cat_list = "  ".join(f"`{c}`" for c in sorted(VALID_CATS))
+        return await message.reply_text(
+            "<b>📦 /index — Batch-index a Telegram channel</b>\n\n"
+            "<b>Usage:</b> <code>/index &lt;channel_link&gt; [category]</code>\n\n"
+            "<b>Examples:</b>\n"
+            "<code>/index https://t.me/mychannel/500</code>\n"
+            "<code>/index https://t.me/c/1234567890/800 bollywood</code>\n\n"
+            f"<b>Categories (optional):</b>\n{cat_list}\n\n"
+            "🎟️ You earn <b>5 credits</b> per file indexed!\n"
+            "⚠️ Bot must be a member of the channel."
+        )
+
+    link = args[0]
+    category = "other"
+    skip_to  = 0
+
+    for a in args[1:]:
+        al = a.lower()
+        if al in VALID_CATS:
+            category = al
+        elif al.isdigit():
+            skip_to = int(al)
+
+    m = _LINK_RE.search(link)
+    if not m:
+        return await message.reply_text(
+            "❌ Invalid link. Use a t.me link, e.g.:\n"
+            "<code>https://t.me/channelname/500</code>"
+        )
+
+    raw_chat   = m.group(1)
+    second_num = m.group(2)
+    third_num  = m.group(3)
+
+    topic_id    = None
+    last_msg_id = None
+    if third_num:
+        topic_id    = int(second_num)
+        last_msg_id = int(third_num)
+    elif second_num:
+        last_msg_id = int(second_num)
+
+    if not last_msg_id:
+        return await message.reply_text(
+            "❌ Please include a message ID in the link, e.g.:\n"
+            "<code>https://t.me/channelname/500</code>"
+        )
+
+    if _index_lock.locked():
+        return await message.reply_text(
+            "⏳ An index job is already running. Please wait for it to finish."
+        )
+
+    _pending[message.from_user.id] = {
+        "raw_chat":    raw_chat,
+        "last_msg_id": last_msg_id,
+        "topic_id":    topic_id,
+        "category":    category,
+        "skip_to":     skip_to,
+        "ts":          time.monotonic(),
+    }
+
+    topic_str = f" (Topic {topic_id})" if topic_id else ""
+    skip_str  = f"\n⏭ Skip first: <code>{skip_to}</code>" if skip_to else ""
+
+    btn = InlineKeyboardMarkup([[
+        InlineKeyboardButton("▶️ Start", callback_data=f"idx_go:{message.from_user.id}"),
+        InlineKeyboardButton("❌ Cancel", callback_data=f"idx_no:{message.from_user.id}"),
+    ]])
+    await message.reply_text(
+        f"<b>📦 Index Configuration</b>\n\n"
+        f"📡 Channel: <code>{raw_chat}</code>{topic_str}\n"
+        f"📨 Up to message: <code>{last_msg_id}</code>{skip_str}\n"
+        f"📂 Category: <code>{category}</code>\n\n"
+        "Ready to start?",
+        reply_markup=btn,
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^idx_no:(\d+)$"))
+async def cb_idx_cancel_confirm(client: Client, query: CallbackQuery):
+    uid = int(query.data.split(":")[1])
+    if query.from_user.id != uid:
+        return await query.answer("Not yours.", show_alert=True)
+    _pending.pop(uid, None)
+    await query.edit_message_text("❌ Index cancelled.")
+    await query.answer()
+
+
+@Client.on_callback_query(filters.regex(r"^idx_go:(\d+)$"))
+async def cb_idx_go(client: Client, query: CallbackQuery):
+    uid = int(query.data.split(":")[1])
+    if query.from_user.id != uid:
+        return await query.answer("Not yours.", show_alert=True)
+
+    data = _pending.pop(uid, None)
+    if not data:
+        return await query.answer("Session expired. Run /index again.", show_alert=True)
+
+    if _index_lock.locked():
+        return await query.edit_message_text("⏳ Another index job is already running.")
+
+    await query.answer("Starting…")
+    status_msg = await query.edit_message_text(
+        "⏳ <b>Index starting…</b>\n\nResolving channel…",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("🛑 Cancel", callback_data=f"idx_cancel:{uid}")
+        ]]),
+    )
+
+    asyncio.create_task(_run_index(
+        client     = client,
+        raw_chat   = data["raw_chat"],
+        last_msg_id= data["last_msg_id"],
+        topic_id   = data.get("topic_id"),
+        category   = data["category"],
+        skip_to    = data.get("skip_to", 0),
+        indexer_id = uid,
+        status_msg = status_msg,
+    ))
+
+
+@Client.on_callback_query(filters.regex(r"^idx_cancel:(\d+)$"))
+async def cb_idx_cancel(client: Client, query: CallbackQuery):
+    uid = int(query.data.split(":")[1])
+    if query.from_user.id != uid and query.from_user.id not in ADMINS:
+        return await query.answer("Not yours.", show_alert=True)
+    _cancel_index.set()
+    await query.answer("🛑 Cancellation requested.", show_alert=True)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Core batch indexer (Pyrogram)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def _run_index(
+    client:      Client,
+    raw_chat:    str,
+    last_msg_id: int,
+    topic_id:    Optional[int],
+    category:    str,
+    skip_to:     int,
+    indexer_id:  int,
+    status_msg:  Message,
+) -> None:
+    saved = dup = no_media = errors = 0
+    start = time.time()
+    _cancel_index.clear()
+
+    async def _edit(text: str, with_cancel: bool = True):
+        try:
+            btn = InlineKeyboardMarkup([[
+                InlineKeyboardButton("🛑 Cancel", callback_data=f"idx_cancel:{indexer_id}")
+            ]]) if with_cancel else None
+            await status_msg.edit_text(text, reply_markup=btn)
+        except Exception:
+            pass
+
+    # Resolve channel
+    try:
+        if raw_chat.isdigit():
+            chat = await client.get_chat(int(f"-100{raw_chat}"))
+        else:
+            chat = await client.get_chat(raw_chat)
+    except Exception as e:
+        return await _edit(
+            f"❌ <b>Cannot access channel</b> <code>{raw_chat}</code>\n\n{e}\n\n"
+            "Make sure the bot is a member.", with_cancel=False
+        )
+
+    total_fetch = last_msg_id - skip_to
+    batches     = math.ceil(total_fetch / INDEX_BATCH_SIZE)
+    current     = skip_to
+    batch_times = []
+
+    await _edit(
+        f"📊 <b>Index starting…</b>\n\n"
+        f"📡 Channel: <code>{chat.title or raw_chat}</code>\n"
+        f"📨 IDs: <code>{skip_to+1}</code> → <code>{last_msg_id}</code>\n"
+        f"📦 Batches: <code>{batches}</code>"
+    )
+
+    async with _index_lock:
+        for batch_num in range(batches):
+            if _cancel_index.is_set():
+                break
+
+            b_start  = time.time()
+            start_id = current + 1
+            end_id   = min(current + INDEX_BATCH_SIZE, last_msg_id)
+            ids      = list(range(start_id, end_id + 1))
+            current += len(ids)
+
+            try:
+                messages = await client.get_messages(chat.id, ids)
+            except FloodWait as fw:
+                await asyncio.sleep(fw.value)
+                try:
+                    messages = await client.get_messages(chat.id, ids)
+                except Exception as e2:
+                    errors += len(ids)
+                    LOGGER.error(f"index batch fetch retry error: {e2}")
+                    continue
+            except Exception as e:
+                errors += len(ids)
+                LOGGER.error(f"index batch fetch error: {e}")
+                continue
+
+            if not isinstance(messages, list):
+                messages = [messages] if messages else []
+
+            for msg in messages:
+                if msg is None or not msg.media:
+                    no_media += 1
+                    continue
+
+                # topic filter
+                if topic_id:
+                    rt = getattr(msg, "reply_to_message_id", None)
+                    if msg.id != topic_id and rt != topic_id:
+                        no_media += 1
+                        continue
+
+                for ftype in ("document", "video", "audio"):
+                    media_obj = getattr(msg, ftype, None)
+                    if media_obj:
+                        break
+                else:
+                    no_media += 1
+                    continue
+
+                media_obj.file_type = ftype
+                media_obj.caption   = msg.caption
+
+                try:
+                    ok, code = await save_file(media_obj)
+                    if ok and code == 1:
+                        saved += 1
+                        # background enrichment + credits
+                        try:
+                            fid, _ = unpack_new_file_id(media_obj.file_id)
+                            from plugins.movie_index import enrich_file
+                            asyncio.create_task(enrich_file(
+                                file_id       = fid,
+                                file_name     = media_obj.file_name or "",
+                                file_size     = media_obj.file_size or 0,
+                                caption       = (msg.caption.html if msg.caption else "") or "",
+                                indexer_user_id = indexer_id,
+                            ))
+                        except Exception as ee:
+                            LOGGER.warning(f"enrich task error: {ee}")
+                    elif code == 0:
+                        dup += 1
+                    else:
+                        errors += 1
+                except Exception as se:
+                    errors += 1
+                    LOGGER.error(f"save_file error: {se}")
+
+            batch_times.append(time.time() - b_start)
+            if len(batch_times) > 20:
+                batch_times.pop(0)
+
+            if (batch_num + 1) % INDEX_EDIT_EVERY == 0 or batch_num == batches - 1:
+                elapsed  = time.time() - start
+                progress = current - skip_to
+                pct      = progress / total_fetch * 100 if total_fetch else 0
+                avg      = sum(batch_times) / len(batch_times)
+                eta      = ((total_fetch - progress) / INDEX_BATCH_SIZE) * avg
+
+                await _edit(
+                    f"📊 <b>Indexing…</b>\n\n"
+                    f"{_bar(pct)} <code>{pct:.1f}%</code>\n\n"
+                    f"✅ Saved: <code>{saved}</code>\n"
+                    f"🔁 Duplicates: <code>{dup}</code>\n"
+                    f"📭 No-media: <code>{no_media}</code>\n"
+                    f"❌ Errors: <code>{errors}</code>\n"
+                    f"⏱ Elapsed: <code>{_htime(elapsed)}</code>\n"
+                    f"⏳ ETA: <code>{_htime(eta)}</code>"
+                )
+
+            await asyncio.sleep(0.4)
+
+    # Done
+    elapsed = time.time() - start
+    note    = "  <i>(cancelled)</i>" if _cancel_index.is_set() else ""
+    await _edit(
+        f"✅ <b>Index complete!{note}</b>\n\n"
+        f"✅ Saved: <code>{saved}</code>\n"
+        f"🔁 Duplicates: <code>{dup}</code>\n"
+        f"📭 No-media: <code>{no_media}</code>\n"
+        f"❌ Errors: <code>{errors}</code>\n"
+        f"⏱ Time: <code>{_htime(elapsed)}</code>\n\n"
+        f"🎟️ Earned <b>{saved * CREDITS_PER_INDEX} credits</b>!",
+        with_cancel=False,
+    )
+
+    # Notify user in PM if ran from group
+    if status_msg.chat.type.name != "PRIVATE":
+        try:
+            await client.send_message(
+                indexer_id,
+                f"🎉 <b>Indexing done!</b>\n"
+                f"✅ {saved} files saved  •  🎟️ +{saved * CREDITS_PER_INDEX} credits\n"
+                f"Time: {_htime(elapsed)}",
+            )
+        except Exception:
+            pass
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Auto-poster loop
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def _fetch_poster_bytes(url: str) -> Optional[bytes]:
+    try:
+        async with aiohttp.ClientSession() as sess:
+            async with sess.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status == 200:
+                    return await r.read()
+    except Exception as e:
+        LOGGER.warning(f"poster fetch error for {url}: {e}")
+    return None
+
+
+async def _build_preview_caption(meta: Optional[dict], file_name: str) -> str:
+    if not meta:
+        return f"<b>🎬 {clean_filename(file_name)}</b>"
+
+    title    = meta.get("title") or clean_filename(file_name)
+    year     = meta.get("year", "")
+    rating   = meta.get("rating", "")
+    genres   = ", ".join((meta.get("genres") or [])[:3])
+    director = meta.get("director", "")
+    overview = (meta.get("overview") or "")[:200]
+    cat      = CATEGORY_LABELS.get(meta.get("category", "other"), "🎞️ Other")
+
+    lines = [f"<b>🎬 {title}</b>  <code>({year})</code>" if year else f"<b>🎬 {title}</b>"]
+    if rating:
+        lines.append(f"⭐ IMDb: <b>{rating}</b>")
+    if genres:
+        lines.append(f"🎭 {genres}")
+    if director:
+        lines.append(f"🎬 Director: {director}")
+    lines.append(f"📂 {cat}")
+    if overview:
+        lines.append(f"\n<i>{overview}…</i>")
+    return "\n".join(lines)
+
+
+async def _post_one_preview(client: Client, file_id: str, file_name: str, chat_id: int) -> bool:
+    """Post a single preview card. Returns True on success."""
+    try:
+        meta = await get_movie_meta(file_id)
+
+        # Part-group dedup: only post once per group
+        grp_id = (meta or {}).get("part_group_id")
+        if grp_id:
+            grp = await get_part_group(grp_id)
+            if grp and grp.get("preview_posted"):
+                # Update button on existing post if msg_id stored
+                prev_msg_id = grp.get("preview_msg_id")
+                if prev_msg_id:
+                    part_count = len(grp.get("file_ids", []))
+                    try:
+                        await client.edit_message_reply_markup(
+                            chat_id=MOVIE_UPDATE_CHANNEL,
+                            message_id=prev_msg_id,
+                            reply_markup=InlineKeyboardMarkup([[
+                                InlineKeyboardButton(
+                                    f"📦 Get All ({part_count} parts)",
+                                    callback_data=f"getgrp:{grp_id}",
+                                )
+                            ]]),
+                        )
+                    except Exception:
+                        pass
+                return True  # skip duplicate post, count as "posted"
+
+        caption = await _build_preview_caption(meta, file_name)
+
+        # Poster image
+        img_bytes: Optional[bytes] = None
+        if meta:
+            poster_url = meta.get("poster") or meta.get("backdrop")
+            if poster_url:
+                img_bytes = await _fetch_poster_bytes(poster_url)
+            if not img_bytes:
+                # Try TMDB via our existing helper
+                title = meta.get("title") or clean_filename(file_name)
+                year  = meta.get("year")
+                try:
+                    tmdb = await fetch_tmdb_data(title, year)
+                    if tmdb:
+                        vis = await get_best_visual(tmdb)
+                        if vis:
+                            img_bytes = await _fetch_poster_bytes(vis)
+                        if not img_bytes and tmdb.get("poster_url"):
+                            img_bytes = await _fetch_poster_bytes(tmdb["poster_url"])
+                except Exception:
+                    pass
+
+        # "Get File" button
+        btn = InlineKeyboardMarkup([[
+            InlineKeyboardButton(
+                "🎬 Get File",
+                url=f"https://t.me/{temp.U_NAME}?start=file_{chat_id}_{file_id}",
+            )
+        ]])
+        if grp_id:
+            btn = InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    "📦 Get All Parts",
+                    callback_data=f"getgrp:{grp_id}",
+                )
+            ]])
+
+        if img_bytes:
+            buf = io.BytesIO(img_bytes)
+            buf.name = "poster.jpg"
+            sent = await client.send_photo(
+                chat_id=MOVIE_UPDATE_CHANNEL,
+                photo=buf,
+                caption=caption,
+                reply_markup=btn,
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            sent = await client.send_photo(
+                chat_id=MOVIE_UPDATE_CHANNEL,
+                photo=DEFAULT_POSTER_URL,
+                caption=caption,
+                reply_markup=btn,
+                parse_mode=ParseMode.HTML,
+            )
+
+        # Mark as posted in movie_meta
+        await upsert_movie_meta(file_id, {"preview_posted": True})
+
+        # Store msg_id on part group so later parts can update the button
+        if grp_id:
+            from database.movie_db import part_groups_col
+            await part_groups_col.update_one(
+                {"group_id": grp_id},
+                {"$set": {"preview_posted": True, "preview_msg_id": sent.id}},
+            )
+
+        return True
+
+    except FloodWait as fw:
+        LOGGER.warning(f"auto-poster FloodWait {fw.value}s")
+        await asyncio.sleep(fw.value)
+        return False
+    except Exception as e:
+        LOGGER.error(f"auto-poster _post_one_preview error: {e}")
+        return False
+
+
+async def _auto_poster_loop(client: Client) -> None:
+    """
+    Daily auto-poster:
+    - Spreads AUTO_POST_DAILY_LIMIT posts evenly through the day.
+    - Resets counter at UTC midnight.
+    - Picks oldest un-posted videos from the Media DB.
+    - Skips files that have no movie_meta or where preview_posted=True.
+    """
+    LOGGER.info("Auto-poster loop started.")
+    posts_today  = 0
+    current_day  = datetime.now(timezone.utc).day
+    interval     = AUTO_POST_INTERVAL
+
+    while True:
+        try:
+            if not _autopost_enabled:
+                await asyncio.sleep(30)
+                continue
+
+            # Reset counter at midnight UTC
+            now = datetime.now(timezone.utc)
+            if now.day != current_day:
+                LOGGER.info(f"Auto-poster: new day, reset ({posts_today} posted yesterday)")
+                posts_today  = 0
+                current_day  = now.day
+
+            if posts_today >= AUTO_POST_DAILY_LIMIT:
+                secs_left = 86400 - now.hour * 3600 - now.minute * 60 - now.second
+                LOGGER.info(f"Auto-poster: daily limit hit ({posts_today}), sleeping {secs_left}s")
+                await asyncio.sleep(max(60, secs_left))
+                continue
+
+            # Find next unposted video from movie_meta
+            from database.movie_db import movie_meta_col
+            doc = await movie_meta_col.find_one(
+                {"preview_posted": {"$ne": True}},
+                sort=[("updated_at", 1)],
+            )
+
+            if not doc:
+                # Fallback: pick from main Media collection, oldest first
+                media_doc = await Media.find_one({})
+                if media_doc:
+                    file_id   = str(media_doc.file_id)
+                    file_name = media_doc.file_name or ""
+                else:
+                    await asyncio.sleep(600)
+                    continue
+            else:
+                file_id   = doc["file_id"]
+                file_name = doc.get("file_name", "")
+
+            LOGGER.info(f"Auto-poster: posting {file_id} ({file_name[:40]})")
+
+            # Use any chat_id from settings as deep-link context
+            # (users click "Get File" which opens the bot PM)
+            success = await _post_one_preview(client, file_id, file_name, chat_id=0)
+
+            if success:
+                posts_today += 1
+                LOGGER.info(f"Auto-poster: posted {posts_today}/{AUTO_POST_DAILY_LIMIT} today")
+                await asyncio.sleep(interval)
+            else:
+                # Mark as posted to avoid looping on failures
+                await upsert_movie_meta(file_id, {"preview_posted": True})
+                await asyncio.sleep(5)
+
+        except asyncio.CancelledError:
+            LOGGER.info("Auto-poster loop cancelled.")
+            break
+        except Exception as e:
+            LOGGER.error(f"auto-poster loop error: {e}")
+            await asyncio.sleep(60)
+
+
+def start_auto_poster(client: Client) -> asyncio.Task:
+    global _autopost_task
+    if _autopost_task is None or _autopost_task.done():
+        _autopost_task = asyncio.create_task(_auto_poster_loop(client))
+        LOGGER.info("Auto-poster background task started.")
+    return _autopost_task
+
+
+def stop_auto_poster() -> None:
+    global _autopost_task
+    if _autopost_task and not _autopost_task.done():
+        _autopost_task.cancel()
+        LOGGER.info("Auto-poster background task stopped.")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# /autopost  (admin toggle)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@Client.on_message(filters.command("autopost") & filters.user(ADMINS))
+async def cmd_autopost(client: Client, message: Message):
+    global _autopost_enabled
+    args = message.command[1:]
+
+    if not args:
+        state = "✅ ON" if _autopost_enabled else "❌ OFF"
+        running = "running" if (_autopost_task and not _autopost_task.done()) else "not running"
+        return await message.reply_text(
+            f"<b>📡 Auto-Poster Status</b>\n\n"
+            f"State: <b>{state}</b>\n"
+            f"Task: <code>{running}</code>\n"
+            f"Daily limit: <code>{AUTO_POST_DAILY_LIMIT}</code> posts/day\n"
+            f"Interval: <code>{_htime(AUTO_POST_INTERVAL)}</code> between posts\n\n"
+            "<b>Commands:</b>\n"
+            "/autopost on — enable\n"
+            "/autopost off — disable\n"
+            "/autopost reset — clear all preview_posted flags (re-post everything)\n"
+            "/autopost now — force-post one preview immediately"
+        )
+
+    cmd = args[0].lower()
+
+    if cmd == "on":
+        _autopost_enabled = True
+        start_auto_poster(client)
+        await message.reply_text("✅ Auto-poster <b>enabled</b>.")
+
+    elif cmd == "off":
+        _autopost_enabled = False
+        await message.reply_text("❌ Auto-poster <b>disabled</b>.")
+
+    elif cmd == "reset":
+        from database.movie_db import movie_meta_col
+        result = await movie_meta_col.update_many(
+            {"preview_posted": True},
+            {"$set": {"preview_posted": False}},
+        )
+        await message.reply_text(
+            f"♻️ Reset <code>{result.modified_count}</code> preview_posted flags.\n"
+            "All videos will be re-posted on next auto-poster cycle."
+        )
+
+    elif cmd == "now":
+        # Force-post one preview right now
+        from database.movie_db import movie_meta_col
+        doc = await movie_meta_col.find_one({"preview_posted": {"$ne": True}}, sort=[("updated_at", 1)])
+        if not doc:
+            return await message.reply_text("Nothing left to post.")
+        await message.reply_text(f"⏳ Posting <code>{doc['file_id']}</code>…")
+        ok = await _post_one_preview(client, doc["file_id"], doc.get("file_name", ""), chat_id=0)
+        await message.reply_text("✅ Posted!" if ok else "❌ Failed — check logs.")
+
+    else:
+        await message.reply_text("Unknown subcommand. Use: on / off / reset / now")

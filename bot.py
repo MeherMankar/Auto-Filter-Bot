@@ -141,6 +141,13 @@ async def SilentXBotz_start():
     temp.B_LINK = me.mention
     SilentX.username = "@" + me.username
     SilentX.loop.create_task(check_expired_premium(SilentX))
+    # ── ExplicitExchange-style auto-poster ─────────────────────────────────
+    try:
+        from plugins.movie_autopost import start_auto_poster
+        start_auto_poster(SilentX)
+        LOGGER.info("Auto-poster background task launched.")
+    except Exception as e:
+        LOGGER.error(f"Auto-poster startup error: {e}")
     LOGGER.info(
         "%s with Pyrofork v%s (Layer %s) started on @%s.",
         me.first_name,
