@@ -110,13 +110,20 @@ async def enrich_file(file_id: str, file_name: str, file_size: int,
             tags.append(lang.lower())
         tags = list(dict.fromkeys(tags))[:10]  # dedupe, max 10
 
-        # ── TMDB fetch ────────────────────────────────────────────────────────
-        tmdb = None
+        # ── Metadata fetch (OMDb → TMDB → silentxbotz fallback) ─────────────
+        info = None
         if title:
             try:
-                tmdb = await fetch_tmdb_data(title, year)
+                from services.imdb_service import fetch_media_info
+                info = await fetch_media_info(title, year=year, season=meta.season)
             except Exception as e:
-                LOGGER.warning(f"enrich TMDB fetch error for '{title}': {e}")
+                LOGGER.warning(f"imdb_service fetch error for '{title}': {e}")
+            # legacy fallback
+            if not info:
+                try:
+                    info = await fetch_tmdb_data(title, year)
+                except Exception:
+                    pass
 
         # Build the DB document (rename to avoid shadowing FileMeta `meta`)
         doc: dict = {
@@ -142,18 +149,27 @@ async def enrich_file(file_id: str, file_name: str, file_size: int,
             "year":       meta.year,
         }
 
-        if tmdb:
-            raw_genres = tmdb.get("genres", [])
+        if info:
+            raw_genres = info.get("genres", [])
             genres = [g if isinstance(g, str) else g.get("name", "") for g in raw_genres]
             doc.update({
-                "director": tmdb.get("director", ""),
-                "cast":     [a if isinstance(a, str) else a.get("name", "") for a in (tmdb.get("cast") or [])[:5]],
+                "director": info.get("director", ""),
+                "cast":     [a if isinstance(a, str) else a.get("name", "") for a in (info.get("cast") or [])[:5]],
                 "genres":   genres,
-                "year":     tmdb.get("release_date", "")[:4] if tmdb.get("release_date") else year,
-                "rating":   tmdb.get("vote_average", ""),
-                "imdb_id":  tmdb.get("imdb_id", ""),
-                "poster":   tmdb.get("poster_url", ""),
-                "overview": (tmdb.get("overview", "") or "")[:300],
+                "year":     info.get("year") or year,
+                "rating":   info.get("rating", ""),
+                "votes":    info.get("votes", ""),
+                "imdb_id":  info.get("imdb_id", ""),
+                "imdb_url": info.get("imdb_url", ""),
+                "tmdb_id":  info.get("tmdb_id"),
+                "poster":   info.get("poster", ""),
+                "backdrop": info.get("backdrop", ""),
+                "overview": (info.get("plot") or "")[:300],
+                "runtime":  info.get("runtime", ""),
+                "type":     info.get("type", "movie"),
+                "seasons":  info.get("seasons"),
+                "rated":    info.get("rated", ""),
+                "meta_source": info.get("source", ""),
             })
             for g in genres[:3]:
                 slug = g.lower().replace(" ", "_")

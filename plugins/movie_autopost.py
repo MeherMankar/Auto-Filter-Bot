@@ -46,7 +46,7 @@ from info import (
     UPDATE_CHANNEL_LNK,
     MULTIPLE_DB,
 )
-from utils import temp, clean_filename, get_size, fetch_tmdb_data, get_best_visual
+from utils import temp, clean_filename, get_size
 from database.ia_filterdb import save_file, Media, Media2, unpack_new_file_id
 from database.users_chats_db import db as users_db
 from database.movie_db import (
@@ -434,8 +434,9 @@ async def _fetch_poster_bytes(url: str) -> Optional[bytes]:
 
 
 async def _fetch_series_poster(meta: Optional[dict], title: str) -> Optional[bytes]:
-    """Try to get a poster: stored URL → TMDB → None."""
+    """Try to get a poster: stored URL → imdb_service → None."""
     img_bytes = None
+    # 1. Stored poster/backdrop from enrichment
     if meta:
         for url_key in ("poster", "backdrop"):
             url = meta.get(url_key)
@@ -443,18 +444,17 @@ async def _fetch_series_poster(meta: Optional[dict], title: str) -> Optional[byt
                 img_bytes = await _fetch_poster_bytes(url)
                 if img_bytes:
                     return img_bytes
-    # TMDB fallback
+    # 2. Live fetch via imdb_service (OMDb → TMDB → silentxbotz)
     try:
+        from services.imdb_service import fetch_poster_url
         year = (meta or {}).get("year")
-        tmdb = await fetch_tmdb_data(title, year)
-        if tmdb:
-            vis = await get_best_visual(tmdb)
-            if vis:
-                img_bytes = await _fetch_poster_bytes(vis)
-            if not img_bytes and tmdb.get("poster_url"):
-                img_bytes = await _fetch_poster_bytes(tmdb["poster_url"])
-    except Exception:
-        pass
+        url  = await fetch_poster_url(title, year=year, prefer_backdrop=True)
+        if url:
+            img_bytes = await _fetch_poster_bytes(url)
+            if img_bytes:
+                return img_bytes
+    except Exception as e:
+        LOGGER.warning(f"imdb_service poster fetch failed for '{title}': {e}")
     return img_bytes
 
 
@@ -554,6 +554,29 @@ async def _build_series_caption_buttons(
         overview = (meta.get("overview") or "")[:180]
         if overview:
             caption_lines.append(f"\n<i>{overview}…</i>")
+    else:
+        # Live fetch from imdb_service
+        try:
+            from services.imdb_service import fetch_media_info
+            live = await fetch_media_info(show_title, year=None)
+            if live:
+                if live.get("rating") and live["rating"] not in ("N/A","0.0","0"):
+                    r_line = f"⭐ IMDb: <b>{live['rating']}</b>/10"
+                    if live.get("imdb_url"):
+                        r_line += f'  <a href="{live["imdb_url"]}">↗</a>'
+                    caption_lines.append(r_line)
+                if live.get("genres"):
+                    g = live["genres"]
+                    if g and isinstance(g[0], dict):
+                        g = [x.get("name","") for x in g]
+                    caption_lines.append("🎭 " + ", ".join(str(x) for x in g[:4]))
+                if live.get("director") and live["director"] != "N/A":
+                    caption_lines.append(f"🎬 Director: {live['director']}")
+                overview = (live.get("plot") or live.get("overview") or "")[:180]
+                if overview:
+                    caption_lines.append(f"\n<i>{overview}…</i>")
+        except Exception:
+            pass
 
     caption = "\n".join(caption_lines)
 
@@ -677,19 +700,98 @@ async def _build_preview_caption(meta: Optional[dict], file_name: str) -> str:
     elif langs:
         tech_parts.append(" + ".join(langs[:3]))
     extras = " ".join(filter(None, [hdr, codec]))
-    if extras:
-        tech_parts.append(extras)
-    if has_esub:
-        tech_parts.append("ESub")
-    if tech_parts:
-        lines.append("🎞 " + " | ".join(tech_parts))
+async def _build_preview_caption(meta: Optional[dict], file_name: str) -> str:
+    from file_parser import parse_file
+    from services.imdb_service import fetch_media_info
 
-    # Metadata lines (no category)
-    if rating:
-        lines.append(f"⭐ IMDb: <b>{rating}</b>/10")
+    parsed   = parse_file(file_name)
+    title    = (meta or {}).get("title") or parsed.clean_title or clean_filename(file_name)
+    year     = (meta or {}).get("year")  or parsed.year or ""
+    quality  = (meta or {}).get("quality")  or parsed.quality  or ""
+    source   = (meta or {}).get("source")   or parsed.source   or ""
+    platform = (meta or {}).get("platform") or parsed.platform or ""
+    codec    = (meta or {}).get("codec")    or parsed.codec    or ""
+    hdr      = (meta or {}).get("hdr")      or parsed.hdr      or ""
+    langs    = (meta or {}).get("languages") or parsed.languages or []
+    is_multi = (meta or {}).get("is_multi",   parsed.is_multi)
+    has_esub = (meta or {}).get("has_esub",   parsed.has_esub)
+    season   = (meta or {}).get("season")   or parsed.season
+    ep_start = (meta or {}).get("ep_start") or parsed.ep_start
+    ep_end   = (meta or {}).get("ep_end")   or parsed.ep_end
+    combined = (meta or {}).get("is_combined", parsed.is_combined)
+
+    # Live fetch via imdb_service if cached metadata is missing/stale
+    info = meta
+    if not info or not info.get("rating"):
+        try:
+            info = await fetch_media_info(title, year=year or None) or meta
+        except Exception:
+            info = meta
+
+    rating   = (info or {}).get("rating",   "")
+    votes    = (info or {}).get("votes",    "")
+    genres   = (info or {}).get("genres",   [])
+    if genres and isinstance(genres[0], dict):
+        genres = [g.get("name", "") for g in genres]
+    director = (info or {}).get("director", "")
+    overview = ((info or {}).get("plot") or (info or {}).get("overview") or "")[:220]
+    imdb_id  = (info or {}).get("imdb_id",  "")
+    imdb_url = (info or {}).get("imdb_url") or (f"https://www.imdb.com/title/{imdb_id}/" if imdb_id else "")
+    media_type = (info or {}).get("type",   "")
+
+    icon = "📺" if (media_type == "series" or season) else "🎬"
+    title_line = f"<b>{icon} {title}</b>"
+    if year:
+        title_line += f"  <code>({year})</code>"
+    lines = [title_line]
+
+    # Series line
+    series_parts = []
+    if season:
+        series_parts.append(f"Season {season}")
+    if combined:
+        if ep_start and ep_end and ep_end != ep_start:
+            series_parts.append(f"Combined (E{int(ep_start):02d}–E{int(ep_end):02d})")
+        else:
+            series_parts.append("Combined")
+    elif ep_start:
+        ep_str = f"Episode {ep_start}"
+        if ep_end and ep_end != ep_start:
+            ep_str = f"Episode {ep_start}–{ep_end}"
+        series_parts.append(ep_str)
+    if series_parts:
+        lines.append("📺 " + " | ".join(series_parts))
+
+    # Tech line
+    tech = []
+    if quality:
+        tech.append(quality)
+    plat_src = " ".join(filter(None, [platform, source]))
+    if plat_src:
+        tech.append(plat_src)
+    if is_multi:
+        tech.append("Multi Audio")
+    elif langs:
+        tech.append(" + ".join(langs[:3]))
+    extras = " ".join(filter(None, [hdr, codec]))
+    if extras:
+        tech.append(extras)
+    if has_esub:
+        tech.append("ESub")
+    if tech:
+        lines.append("🎞 " + " | ".join(tech))
+
+    # Metadata
+    if rating and rating not in ("N/A", "0.0", "0"):
+        r_line = f"⭐ IMDb: <b>{rating}</b>/10"
+        if votes and votes not in ("N/A", "0"):
+            r_line += f"  <i>({votes} votes)</i>"
+        if imdb_url:
+            r_line += f'  <a href="{imdb_url}">↗</a>'
+        lines.append(r_line)
     if genres:
-        lines.append(f"🎭 {genres}")
-    if director:
+        lines.append("🎭 " + ", ".join(str(g) for g in genres[:4]))
+    if director and director != "N/A":
         lines.append(f"🎬 Director: {director}")
     if overview:
         lines.append(f"\n<i>{overview}…</i>")
