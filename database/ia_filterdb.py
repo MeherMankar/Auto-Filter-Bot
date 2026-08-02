@@ -2,6 +2,7 @@ import asyncio
 from struct import pack
 import re
 import base64
+import hashlib
 from typing import Dict, List, Tuple, Optional
 from pyrogram.file_id import FileId
 from pymongo.errors import DuplicateKeyError
@@ -56,7 +57,93 @@ _db_size_cache = {
     'time': 0,
     'size': 0
 }
-DB_SIZE_CACHE_DURATION = 60 
+DB_SIZE_CACHE_DURATION = 60
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Duplicate-prevention helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _make_content_hash(file_name: str, file_size: int, caption: str = "") -> str:
+    """
+    Layer-2 duplicate key: normalised filename + exact file size + normalised caption.
+    Catches the same physical file re-uploaded with a slightly different name/caption.
+    """
+    norm_name = re.sub(r'[\._\-\+\s]+', ' ', file_name).lower().strip()
+    norm_name = re.sub(r'\[[^\]]*\]|\([^)]*\)', '', norm_name).strip()
+    # normalise caption — strip HTML tags, lower, collapse spaces
+    norm_cap  = re.sub(r'<[^>]+>', '', caption or '').lower()
+    norm_cap  = re.sub(r'\s+', ' ', norm_cap).strip()
+    raw = f"{norm_name}:{file_size}:{norm_cap}"
+    return hashlib.md5(raw.encode()).hexdigest()
+
+
+def _make_semantic_key(file_name: str, caption: str = "") -> str:
+    """
+    Layer-3 duplicate key: show title + season + episode + quality,
+    derived from both filename AND caption together.
+    Returns empty string for movies (no S/E pattern).
+    """
+    try:
+        from file_parser import parse_file
+        # combine filename and caption for richer parsing
+        combined = f"{file_name} {caption or ''}".strip()
+        meta = parse_file(combined)
+        if meta.season is None and meta.ep_start is None:
+            return ""   # movie — skip semantic dedup
+        title  = re.sub(r'\s+', ' ', (meta.clean_title or "").lower().strip())
+        season = str(meta.season or 0)
+        ep     = str(meta.ep_start or 0)
+        qual   = (meta.quality or "").lower()
+        raw    = f"{title}:s{season}:e{ep}:{qual}"
+        return hashlib.md5(raw.encode()).hexdigest()
+    except Exception:
+        return ""
+
+
+async def _is_duplicate(file_id: str, content_hash: str, sem_key: str) -> bool:
+    """
+    Returns True if any duplicate layer matches.
+    Checks both Media and Media2 collections.
+    """
+    # Layer 1 — exact file_id (handled by existing code before this is called)
+    # Layer 2 — content hash
+    if content_hash:
+        flt = {"content_hash": content_hash}
+        if await Media.collection.find_one(flt, {"_id": 1}):
+            return True
+        if MULTIPLE_DB and await Media2.collection.find_one(flt, {"_id": 1}):
+            return True
+
+    # Layer 3 — semantic key (same show+season+episode+quality)
+    if sem_key:
+        flt = {"sem_key": sem_key}
+        if await Media.collection.find_one(flt, {"_id": 1}):
+            return True
+        if MULTIPLE_DB and await Media2.collection.find_one(flt, {"_id": 1}):
+            return True
+
+    return False
+
+
+async def ensure_dedup_indexes():
+    """Create sparse indexes for the new dedup fields (run once at startup)."""
+    try:
+        await Media.collection.create_index(
+            [("content_hash", 1)], sparse=True, background=True
+        )
+        await Media.collection.create_index(
+            [("sem_key", 1)], sparse=True, background=True
+        )
+        if MULTIPLE_DB:
+            await Media2.collection.create_index(
+                [("content_hash", 1)], sparse=True, background=True
+            )
+            await Media2.collection.create_index(
+                [("sem_key", 1)], sparse=True, background=True
+            )
+    except Exception as e:
+        LOGGER.warning(f"ensure_dedup_indexes: {e}")
 
 
 @lru_cache(maxsize=512)
@@ -115,6 +202,7 @@ async def save_file(media) -> Tuple[bool, int]:
     try:
         file_id, file_ref = unpack_new_file_id(media.file_id)
         file_name = clean_filename(media.file_name)
+        caption   = media.caption.html if media.caption else ""
         use_secondary = False
         saveMedia = Media
 
@@ -125,20 +213,29 @@ async def save_file(media) -> Tuple[bool, int]:
                 saveMedia = Media2
                 use_secondary = True
 
+        # ── Layer 1: exact file_id ────────────────────────────────────────────
         if use_secondary:
             exists_in_primary, exists_in_secondary = await asyncio.gather(
                 Media.find_one({'_id': file_id}),
                 Media2.find_one({'_id': file_id})
             )
             if exists_in_primary or exists_in_secondary:
-                LOGGER.info(f'{file_name} Is Already Saved In Database!')
+                LOGGER.info(f'{file_name} — duplicate file_id, skipped.')
                 return False, 0
         else:
-            exists = await Media.find_one({'_id': file_id})
-            if exists:
-                LOGGER.info(f'{file_name} Is Already Saved In Primary Database!')
+            if await Media.find_one({'_id': file_id}):
+                LOGGER.info(f'{file_name} — duplicate file_id, skipped.')
                 return False, 0
 
+        # ── Layer 2 + 3: content hash & semantic key ──────────────────────────
+        content_hash = _make_content_hash(file_name, media.file_size, caption)
+        sem_key      = _make_semantic_key(file_name, caption)
+
+        if await _is_duplicate(file_id, content_hash, sem_key):
+            LOGGER.info(f'{file_name} — duplicate (content/semantic), skipped.')
+            return False, 0
+
+        # ── Save ──────────────────────────────────────────────────────────────
         file = saveMedia(
             file_id=file_id,
             file_ref=file_ref,
@@ -146,16 +243,32 @@ async def save_file(media) -> Tuple[bool, int]:
             file_size=media.file_size,
             file_type=media.file_type,
             mime_type=media.mime_type,
-            caption=media.caption.html if media.caption else None,
+            caption=caption or None,
         )
         await file.commit()
-        LOGGER.info(f'{file_name} Saved Successfully In {"Secondary" if use_secondary else "Primary"} Database')
+
+        # Store dedup keys directly on the raw collection (umongo doesn't need schema change)
+        update_doc: Dict = {}
+        if content_hash:
+            update_doc["content_hash"] = content_hash
+        if sem_key:
+            update_doc["sem_key"] = sem_key
+        if update_doc:
+            await saveMedia.collection.update_one(
+                {"_id": file_id}, {"$set": update_doc}
+            )
+
+        LOGGER.info(
+            f'{file_name} saved in {"Secondary" if use_secondary else "Primary"} DB'
+            f' [hash={content_hash[:8]} sem={sem_key[:8] if sem_key else "none"}]'
+        )
         return True, 1
+
     except ValidationError as e:
-        LOGGER.error(f'Validation Error While Saving File: {e}')
+        LOGGER.error(f'Validation Error saving file: {e}')
         return False, 2
     except DuplicateKeyError:
-        LOGGER.info(f'{file_name} Is Already Saved In {"Secondary" if use_secondary else "Primary"} Database')
+        LOGGER.info(f'{file_name} — DuplicateKeyError, skipped.')
         return False, 0
     except Exception as e:
         LOGGER.error(f"Unexpected error in save_file: {e}")

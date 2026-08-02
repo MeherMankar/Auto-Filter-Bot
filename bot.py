@@ -40,7 +40,10 @@ def ping_loop():
         time.sleep(120)
 
 
-if URL:
+# Only start ping loop if URL points to a real external host (not localhost/0.0.0.0)
+_ping_url = URL or ""
+_is_local  = not _ping_url or any(x in _ping_url for x in ("0.0.0.0", "localhost", "127.0.0.1"))
+if _ping_url and not _is_local:
     threading.Thread(target=ping_loop, daemon=True).start()
 
 
@@ -122,6 +125,9 @@ async def SilentXBotz_start():
         await Media.ensure_indexes()
         if MULTIPLE_DB:
             await Media2.ensure_indexes()
+        # Dedup indexes for content_hash and sem_key
+        from database.ia_filterdb import ensure_dedup_indexes
+        await ensure_dedup_indexes()
         if MULTIPLE_DB:
             LOGGER.info("Multiple Database Mode On. Now Files Will Be Saved In Second DB If First DB Is Full")
         else:

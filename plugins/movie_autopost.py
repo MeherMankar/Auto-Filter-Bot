@@ -45,6 +45,7 @@ from info import (
     PROTECT_CONTENT, AUTO_DELETE_TIME,
     UPDATE_CHANNEL_LNK,
     MULTIPLE_DB,
+    BUTTON_MODE,
 )
 from utils import temp, clean_filename, get_size
 from database.ia_filterdb import save_file, Media, Media2, unpack_new_file_id
@@ -494,10 +495,20 @@ async def _build_series_caption_buttons(
     client: Client,
 ) -> tuple:
     """
-    Build caption + inline buttons for a series group post.
-    One button per episode: e.g.  [▶️ Episode 1 · 720p]  [▶️ Episode 2 · 720p]
-    Combined packs show as:        [📦 All Episodes (E01–E10) · 720p]
+    Build caption + inline buttons (or text links) for a series group post.
+
+    Button mode  (BUTTON_MODE=True):
+        Caption = show title + tech info + IMDB data
+        Buttons = one per episode: [▶️ Episode 1 · 720p]
+
+    Text mode  (BUTTON_MODE=False):
+        Caption = show title + tech info + IMDB data +
+                  numbered list of clickable episode links
+        Buttons = empty (just a single "📥 Get All" button)
     """
+    from info import BUTTON_MODE
+    from services.imdb_service import fetch_media_info
+
     show_title = series_grp.get("show_title", "Unknown")
     season     = series_grp.get("season")
     episodes   = sorted(
@@ -505,32 +516,34 @@ async def _build_series_caption_buttons(
         key=lambda e: (e.get("ep_num") or 0)
     )
 
-    # ── Caption ───────────────────────────────────────────────────────────────
+    # ── Live IMDB fetch ───────────────────────────────────────────────────────
+    live = meta
+    if not live or not live.get("rating"):
+        try:
+            live = await fetch_media_info(show_title, year=None) or meta
+        except Exception:
+            live = meta
+
+    # ── Caption header ────────────────────────────────────────────────────────
     title_line = f"<b>📺 {show_title}</b>"
     if season:
         title_line += f"  —  Season {season}"
 
-    # Collect unique qualities from episodes
-    qualities = list(dict.fromkeys(
-        e.get("quality") or "" for e in episodes if e.get("quality")
-    ))
+    qualities = list(dict.fromkeys(e.get("quality") or "" for e in episodes if e.get("quality")))
     platforms = list(dict.fromkeys(
         " ".join(filter(None, [e.get("platform"), e.get("source")])).strip()
         for e in episodes
     ))
-    langs = list(dict.fromkeys(
+    langs_list = list(dict.fromkeys(
         " + ".join(e.get("languages") or []) for e in episodes if e.get("languages")
     ))
 
-    tech_parts = []
-    if qualities:
-        tech_parts.append(" / ".join(qualities[:3]))
-    if platforms and platforms[0]:
-        tech_parts.append(platforms[0])
-    if langs and langs[0]:
-        tech_parts.append(langs[0])
+    tech = []
+    if qualities:    tech.append(" / ".join(qualities[:3]))
+    if platforms and platforms[0]: tech.append(platforms[0])
+    if langs_list and langs_list[0]: tech.append(langs_list[0])
 
-    ep_nums = [e.get("ep_num") for e in episodes if e.get("ep_num") is not None]
+    ep_nums  = [e.get("ep_num") for e in episodes if e.get("ep_num") is not None]
     ep_range = ""
     if ep_nums:
         mn, mx = min(ep_nums), max(ep_nums)
@@ -540,47 +553,73 @@ async def _build_series_caption_buttons(
     caption_lines = [title_line]
     if ep_range:
         caption_lines.append(f"📺 {ep_range}")
-    if tech_parts:
-        caption_lines.append("🎞 " + " | ".join(tech_parts))
+    if tech:
+        caption_lines.append("🎞 " + " | ".join(tech))
 
-    # TMDB extras
-    if meta:
-        if meta.get("rating"):
-            caption_lines.append(f"⭐ IMDb: <b>{meta['rating']}</b>/10")
-        if meta.get("genres"):
-            caption_lines.append("🎭 " + ", ".join(meta["genres"][:3]))
-        if meta.get("director"):
-            caption_lines.append(f"🎬 Director: {meta['director']}")
-        overview = (meta.get("overview") or "")[:180]
+    # IMDB metadata
+    if live:
+        rating = live.get("rating", "")
+        votes  = live.get("votes",  "")
+        genres = live.get("genres", [])
+        if genres and isinstance(genres[0], dict):
+            genres = [g.get("name", "") for g in genres]
+        director = live.get("director", "")
+        imdb_url = live.get("imdb_url", "")
+        overview = (live.get("plot") or live.get("overview") or "")[:180]
+
+        if rating and rating not in ("N/A", "0.0", "0"):
+            r_line = f"⭐ IMDb: <b>{rating}</b>/10"
+            if votes and votes not in ("N/A", "0"):
+                r_line += f"  <i>({votes} votes)</i>"
+            if imdb_url:
+                r_line += f'  <a href="{imdb_url}">↗</a>'
+            caption_lines.append(r_line)
+        if genres:
+            caption_lines.append("🎭 " + ", ".join(str(g) for g in genres[:4]))
+        if director and director != "N/A":
+            caption_lines.append(f"🎬 Director: {director}")
         if overview:
             caption_lines.append(f"\n<i>{overview}…</i>")
-    else:
-        # Live fetch from imdb_service
-        try:
-            from services.imdb_service import fetch_media_info
-            live = await fetch_media_info(show_title, year=None)
-            if live:
-                if live.get("rating") and live["rating"] not in ("N/A","0.0","0"):
-                    r_line = f"⭐ IMDb: <b>{live['rating']}</b>/10"
-                    if live.get("imdb_url"):
-                        r_line += f'  <a href="{live["imdb_url"]}">↗</a>'
-                    caption_lines.append(r_line)
-                if live.get("genres"):
-                    g = live["genres"]
-                    if g and isinstance(g[0], dict):
-                        g = [x.get("name","") for x in g]
-                    caption_lines.append("🎭 " + ", ".join(str(x) for x in g[:4]))
-                if live.get("director") and live["director"] != "N/A":
-                    caption_lines.append(f"🎬 Director: {live['director']}")
-                overview = (live.get("plot") or live.get("overview") or "")[:180]
-                if overview:
-                    caption_lines.append(f"\n<i>{overview}…</i>")
-        except Exception:
-            pass
 
+    # ── TEXT MODE: append numbered episode links to caption ───────────────────
+    if not BUTTON_MODE:
+        caption_lines.append("")   # blank line before list
+        for i, ep in enumerate(episodes, start=1):
+            fid      = ep.get("file_id", "")
+            ep_num   = ep.get("ep_num")
+            ep_end   = ep.get("ep_end")
+            combined = ep.get("is_combined", False)
+            quality  = ep.get("quality", "")
+
+            if combined:
+                if ep_num and ep_end and ep_end != ep_num:
+                    ep_label = f"E{ep_num:02d}–E{ep_end:02d} [All]"
+                else:
+                    ep_label = "All Episodes"
+            elif ep_num is not None:
+                ep_label = f"Episode {ep_num}"
+                if ep_end and ep_end != ep_num:
+                    ep_label = f"Episode {ep_num}–{ep_end}"
+            else:
+                ep_label = f"File {i}"
+
+            size_label = f"{quality}" if quality else ""
+            line = (
+                f"<b>{i}. <a href='https://t.me/{temp.U_NAME}?start=file_0_{fid}'>"
+                f"{ep_label}{' · ' + size_label if size_label else ''}"
+                f"</a></b>"
+            )
+            caption_lines.append(line)
+
+        caption  = "\n".join(caption_lines)
+        # single utility button in text mode
+        buttons  = InlineKeyboardMarkup([[
+            InlineKeyboardButton("📥 Get All Episodes", callback_data=f"getgrp:{series_grp.get('series_id','')}")
+        ]])
+        return caption, buttons
+
+    # ── BUTTON MODE: one inline button per episode ────────────────────────────
     caption = "\n".join(caption_lines)
-
-    # ── Buttons — one per episode/file ────────────────────────────────────────
     rows = []
     for ep in episodes:
         fid      = ep.get("file_id", "")
@@ -619,20 +658,47 @@ async def _build_movie_caption_buttons(
     file_id: str,
     file_name: str,
 ) -> tuple:
-    """Caption + button for a standalone movie."""
+    """
+    Caption + button(s) for a standalone movie.
+
+    Button mode: single [🎬 Get File] inline button
+    Text mode:   file link embedded in caption, no get-file button
+    """
+    from info import BUTTON_MODE
+
     caption = await _build_preview_caption(meta, file_name)
     grp_id  = (meta or {}).get("part_group_id")
-    if grp_id:
-        btn = InlineKeyboardMarkup([[
-            InlineKeyboardButton("📦 Get All Parts", callback_data=f"getgrp:{grp_id}")
-        ]])
+
+    if not BUTTON_MODE:
+        # Append a clickable text link in the caption itself
+        link = f"https://t.me/{temp.U_NAME}?start=file_0_{file_id}"
+        if grp_id:
+            # part groups use callback, not URL deep link
+            pass
+        else:
+            title = (meta or {}).get("title") or clean_filename(file_name)
+            caption += f"\n\n<b>📥 <a href='{link}'>{title}</a></b>"
+
+        if grp_id:
+            btn = InlineKeyboardMarkup([[
+                InlineKeyboardButton("📦 Get All Parts", callback_data=f"getgrp:{grp_id}")
+            ]])
+        else:
+            btn = InlineKeyboardMarkup([[
+                InlineKeyboardButton("📥 Get File", url=link)
+            ]])
     else:
-        btn = InlineKeyboardMarkup([[
-            InlineKeyboardButton(
-                "🎬 Get File",
-                url=f"https://t.me/{temp.U_NAME}?start=file_0_{file_id}",
-            )
-        ]])
+        if grp_id:
+            btn = InlineKeyboardMarkup([[
+                InlineKeyboardButton("📦 Get All Parts", callback_data=f"getgrp:{grp_id}")
+            ]])
+        else:
+            btn = InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    "🎬 Get File",
+                    url=f"https://t.me/{temp.U_NAME}?start=file_0_{file_id}",
+                )
+            ]])
     return caption, btn
 
 
@@ -1017,18 +1083,23 @@ async def cmd_autopost(client: Client, message: Message):
     args = message.command[1:]
 
     if not args:
-        state = "✅ ON" if _autopost_enabled else "❌ OFF"
+        state   = "✅ ON" if _autopost_enabled else "❌ OFF"
         running = "running" if (_autopost_task and not _autopost_task.done()) else "not running"
+        mode    = "buttons" if BUTTON_MODE else "text"
         return await message.reply_text(
             f"<b>📡 Auto-Poster Status</b>\n\n"
             f"State: <b>{state}</b>\n"
             f"Task: <code>{running}</code>\n"
+            f"Mode: <code>{mode}</code>\n"
             f"Daily limit: <code>{AUTO_POST_DAILY_LIMIT}</code> posts/day\n"
             f"Interval: <code>{_htime(AUTO_POST_INTERVAL)}</code> between posts\n\n"
             "<b>Commands:</b>\n"
             "/autopost on — enable\n"
             "/autopost off — disable\n"
-            "/autopost reset — clear all preview_posted flags (re-post everything)\n"
+            "/autopost mode buttons — inline buttons per episode\n"
+            "/autopost mode text — numbered links in caption\n"
+            "/autopost dedup — remove duplicate episodes from series groups\n"
+            "/autopost reset — clear all preview_posted flags\n"
             "/autopost now — force-post one preview immediately"
         )
 
@@ -1044,14 +1115,44 @@ async def cmd_autopost(client: Client, message: Message):
         await message.reply_text("❌ Auto-poster <b>disabled</b>.")
 
     elif cmd == "reset":
-        from database.movie_db import movie_meta_col
+        from database.movie_db import movie_meta_col, series_groups_col
         result = await movie_meta_col.update_many(
             {"preview_posted": True},
             {"$set": {"preview_posted": False}},
         )
+        await series_groups_col.update_many(
+            {"preview_posted": True},
+            {"$set": {"preview_posted": False, "preview_msg_id": None}},
+        )
         await message.reply_text(
             f"♻️ Reset <code>{result.modified_count}</code> preview_posted flags.\n"
             "All videos will be re-posted on next auto-poster cycle."
+        )
+
+    elif cmd == "dedup":
+        # Remove duplicate episode entries from all series groups
+        from database.movie_db import series_groups_col
+        msg = await message.reply_text("⏳ Deduplicating series groups…")
+        fixed = 0
+        async for grp in series_groups_col.find({}):
+            episodes = grp.get("episodes", [])
+            seen_ep: dict = {}
+            deduped = []
+            for ep in episodes:
+                key = ep.get("ep_num") if ep.get("ep_num") is not None else ep.get("file_id")
+                if key not in seen_ep:
+                    seen_ep[key] = True
+                    deduped.append(ep)
+            if len(deduped) < len(episodes):
+                await series_groups_col.update_one(
+                    {"series_id": grp["series_id"]},
+                    {"$set": {"episodes": deduped, "preview_posted": False}},
+                )
+                fixed += 1
+        await msg.edit_text(
+            f"✅ Dedup complete.\n"
+            f"Fixed <code>{fixed}</code> series groups.\n"
+            f"Use /autopost reset then /autopost now to repost."
         )
 
     elif cmd == "now":
@@ -1063,6 +1164,25 @@ async def cmd_autopost(client: Client, message: Message):
         await message.reply_text(f"⏳ Posting <code>{doc['file_id']}</code>…")
         ok = await _post_one_preview(client, doc["file_id"], doc.get("file_name", ""), chat_id=0)
         await message.reply_text("✅ Posted!" if ok else "❌ Failed — check logs.")
+
+    elif cmd == "mode":
+        # Toggle or show button/text mode for channel posts
+        import info as _info
+        sub = args[1].lower() if len(args) > 1 else ""
+        if sub == "buttons":
+            _info.BUTTON_MODE = True
+            await message.reply_text("✅ Channel posts now use <b>button mode</b> (one button per episode).")
+        elif sub == "text":
+            _info.BUTTON_MODE = False
+            await message.reply_text("✅ Channel posts now use <b>text mode</b> (numbered links in caption).")
+        else:
+            import info as _info2
+            current = "buttons" if _info2.BUTTON_MODE else "text"
+            await message.reply_text(
+                f"<b>Current channel post mode: <code>{current}</code></b>\n\n"
+                "/autopost mode buttons — inline button per episode\n"
+                "/autopost mode text — numbered text links in caption"
+            )
 
     else:
         await message.reply_text("Unknown subcommand. Use: on / off / reset / now")
@@ -1149,3 +1269,102 @@ async def cmd_backfill(client: Client, message: Message):
     except Exception as e:
         await status.edit_text(f"❌ Backfill failed: <code>{e}</code>")
         LOGGER.error(f"backfill command error: {e}")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# /dedup_db — scan existing DB and remove duplicate files (admin only)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@Client.on_message(filters.command("dedup_db") & filters.user(ADMINS))
+async def cmd_dedup_db(client: Client, message: Message):
+    """
+    Scan the entire Media DB and remove duplicate files.
+    Duplicates are detected by:
+      • content_hash (same normalised filename + file_size)
+      • sem_key (same show + season + episode + quality)
+    The FIRST occurrence of each hash is kept; subsequent ones are deleted.
+
+    Usage:  /dedup_db          — scan all files
+            /dedup_db dry      — count only, don't delete
+    """
+    dry = len(message.command) > 1 and message.command[1].lower() == "dry"
+    mode_str = "DRY RUN" if dry else "DELETING"
+    status = await message.reply_text(
+        f"⏳ <b>Dedup scan starting ({mode_str})…</b>\nThis may take a while for large DBs."
+    )
+
+    from database.ia_filterdb import (
+        Media, Media2, MULTIPLE_DB,
+        _make_content_hash, _make_semantic_key, unpack_new_file_id,
+    )
+
+    seen_content: dict = {}   # content_hash → file_id
+    seen_sem:     dict = {}   # sem_key      → file_id
+    to_delete_primary:   list = []
+    to_delete_secondary: list = []
+    scanned = 0
+
+    async def _scan(col_class, delete_list):
+        nonlocal scanned
+        projection = {"_id": 1, "file_name": 1, "file_size": 1, "caption": 1,
+                      "content_hash": 1, "sem_key": 1}
+        async for doc in col_class.collection.find({}, projection):
+            scanned += 1
+            fid       = str(doc.get("_id", ""))
+            fname     = doc.get("file_name", "")
+            fsize     = doc.get("file_size", 0)
+            caption   = doc.get("caption", "") or ""
+
+            ch  = doc.get("content_hash") or _make_content_hash(fname, fsize)
+            sk  = doc.get("sem_key")      or _make_semantic_key(fname, caption)
+
+            is_dup = False
+            if ch and ch in seen_content:
+                is_dup = True
+            elif ch:
+                seen_content[ch] = fid
+
+            if not is_dup and sk and sk in seen_sem:
+                is_dup = True
+            elif sk and not is_dup:
+                seen_sem[sk] = fid
+
+            if is_dup:
+                delete_list.append(fid)
+
+            if scanned % 200 == 0:
+                await status.edit_text(
+                    f"⏳ Scanned: <code>{scanned}</code> | "
+                    f"Duplicates found: <code>{len(to_delete_primary)+len(to_delete_secondary)}</code>"
+                )
+
+    await _scan(Media, to_delete_primary)
+    if MULTIPLE_DB:
+        await _scan(Media2, to_delete_secondary)
+
+    total_dups = len(to_delete_primary) + len(to_delete_secondary)
+
+    if dry:
+        await status.edit_text(
+            f"🔍 <b>Dry run complete</b>\n\n"
+            f"Scanned: <code>{scanned}</code> files\n"
+            f"Duplicates found: <code>{total_dups}</code>\n\n"
+            f"Run <code>/dedup_db</code> (without 'dry') to delete them."
+        )
+        return
+
+    # Delete
+    deleted = 0
+    if to_delete_primary:
+        result = await Media.collection.delete_many({"_id": {"$in": to_delete_primary}})
+        deleted += result.deleted_count
+    if to_delete_secondary and MULTIPLE_DB:
+        result = await Media2.collection.delete_many({"_id": {"$in": to_delete_secondary}})
+        deleted += result.deleted_count
+
+    await status.edit_text(
+        f"✅ <b>Dedup complete!</b>\n\n"
+        f"Scanned: <code>{scanned}</code> files\n"
+        f"Deleted: <code>{deleted}</code> duplicates\n\n"
+        f"The DB is now clean. All future indexing uses 3-layer dedup."
+    )

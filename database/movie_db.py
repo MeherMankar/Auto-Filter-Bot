@@ -448,7 +448,8 @@ async def register_episode(
     languages: List[str],
 ) -> str:
     """
-    Register one episode (or combined pack) into its series group.
+    Register one episode into its series group.
+    Deduplicates by ep_num — one entry per episode number per series group.
     Returns the series_id.
     """
     series_id = _make_series_id(show_title, season)
@@ -465,28 +466,50 @@ async def register_episode(
     }
 
     try:
+        # Upsert the group document (create if not exists)
         await series_groups_col.update_one(
             {"series_id": series_id},
             {
                 "$setOnInsert": {
-                    "series_id":   series_id,
-                    "show_title":  show_title,
-                    "season":      season,
-                    "preview_posted":   False,
-                    "preview_msg_id":   None,
-                    "preview_chat_id":  None,
-                    "created_at":  datetime.now(timezone.utc),
+                    "series_id":      series_id,
+                    "show_title":     show_title,
+                    "season":         season,
+                    "preview_posted": False,
+                    "preview_msg_id": None,
+                    "preview_chat_id":None,
+                    "created_at":     datetime.now(timezone.utc),
+                    "episodes":       [],
                 },
-                "$addToSet": {"episodes": episode_entry},
                 "$set": {"updated_at": datetime.now(timezone.utc)},
             },
             upsert=True,
         )
+
+        # ── Dedup by ep_num: remove any existing entry for the same episode ──
+        if ep_num is not None:
+            await series_groups_col.update_one(
+                {"series_id": series_id},
+                {"$pull": {"episodes": {"ep_num": ep_num}}},
+            )
+        else:
+            # For combined/unknown ep, dedup by file_id
+            await series_groups_col.update_one(
+                {"series_id": series_id},
+                {"$pull": {"episodes": {"file_id": file_id}}},
+            )
+
+        # Add the new (or updated) entry
+        await series_groups_col.update_one(
+            {"series_id": series_id},
+            {"$push": {"episodes": episode_entry}},
+        )
+
         # Tag the movie_meta doc with this series_id
         await movie_meta_col.update_one(
             {"file_id": file_id},
             {"$set": {"series_id": series_id}},
         )
+
     except Exception as e:
         LOGGER.error(f"register_episode error: {e}")
 
