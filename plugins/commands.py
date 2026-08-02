@@ -25,6 +25,24 @@ from .fsub_helper import check_force_subscription, is_req_subscribed, is_subscri
 TIMEZONE = "Asia/Kolkata"
 BATCH_FILES = {}
 
+# ── Per-user send dedup: prevent the same file being sent twice within 10s ───
+# Key: (user_id, file_id) → timestamp of last send
+_RECENT_SENDS: dict = {}
+_SEND_DEDUP_TTL = 10   # seconds
+
+def _is_recent_send(user_id: int, file_id: str) -> bool:
+    key = (user_id, file_id)
+    ts  = _RECENT_SENDS.get(key, 0)
+    if time.time() - ts < _SEND_DEDUP_TTL:
+        return True
+    _RECENT_SENDS[key] = time.time()
+    # housekeep — drop entries older than TTL
+    now = time.time()
+    expired = [k for k, v in _RECENT_SENDS.items() if now - v > _SEND_DEDUP_TTL * 3]
+    for k in expired:
+        _RECENT_SENDS.pop(k, None)
+    return False
+
 @Client.on_message(filters.command("start") & filters.incoming)
 async def start(client, message):
     bot_id = client.me.id
@@ -360,8 +378,13 @@ async def start(client, message):
         return
 
     user = message.from_user.id
-    files_ = await get_file_details(file_id)  
+    files_ = await get_file_details(file_id)
     settings = await get_settings(int(grp_id))
+
+    # ── Dedup: block if this user already received this file in the last 10s ─
+    if _is_recent_send(user, file_id):
+        LOGGER.info(f"Dedup: suppressed duplicate send of {file_id} to user {user}")
+        return
     if not files_:
         pre, file_id = ((base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))).decode("ascii")).split("_", 1)
         try:
