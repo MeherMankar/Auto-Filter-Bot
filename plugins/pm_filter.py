@@ -154,16 +154,11 @@ async def generic_filter_handler(client, query, key, offset, search_query):
         from file_parser import parse_file
         for file in files:
             meta = parse_file(f"{file.file_name or ''} {getattr(file, 'caption', '') or ''}")
+            title = meta.clean_title or clean_filename(file.file_name or "")
             badge = meta.badge()
-            label = f"{silent_size(file.file_size)}"
-            if badge:
-                label += f" | {badge}"
-            else:
-                label += f" | {extract_tag(file.file_name)} {clean_filename(file.file_name)}"
-            btn.append([InlineKeyboardButton(
-                text=label[:64],
-                callback_data=f'file#{file.file_id}'
-            )])
+            label = f"{title} | {badge}" if (title and badge) else (title or badge or clean_filename(file.file_name or ""))
+            label = label.strip(" |")
+            btn.append([InlineKeyboardButton(text=label[:64], callback_data=f'file#{file.file_id}')])
     btn.insert(0, [
         InlineKeyboardButton("ᴘɪxᴇʟ", callback_data=f"qualities#{key}#0"),
         InlineKeyboardButton("ʟᴀɴɢᴜᴀɢᴇ", callback_data=f"languages#{key}#0"),
@@ -890,16 +885,11 @@ async def auto_filter(client, msg, spoll=False):
         from file_parser import parse_file
         for file in files:
             meta = parse_file(f"{file.file_name or ''} {getattr(file, 'caption', '') or ''}")
+            title = meta.clean_title or clean_filename(file.file_name or "")
             badge = meta.badge()
-            label = f"{silent_size(file.file_size)}"
-            if badge:
-                label += f" | {badge}"
-            else:
-                label += f" | {extract_tag(file.file_name)} {clean_filename(file.file_name)}"
-            btn.append([InlineKeyboardButton(
-                text=label[:64],
-                callback_data=f'file#{file.file_id}'
-            )])
+            label = f"{title} | {badge}" if (title and badge) else (title or badge or clean_filename(file.file_name or ""))
+            label = label.strip(" |")
+            btn.append([InlineKeyboardButton(text=label[:64], callback_data=f'file#{file.file_id}')])
     
     btn.insert(0, [
         InlineKeyboardButton("ᴘɪxᴇʟ", callback_data=f"qualities#{key}#0"),

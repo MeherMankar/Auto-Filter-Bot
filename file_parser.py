@@ -53,30 +53,35 @@ _AUDIO_RE = re.compile(
     r'DTS[.\s-]?(?:HD|MA|X|ES)?|EAC3|AC3|AAC[\s.]?(?:5[\s.]1|7[\s.]1|2[\s.]0)?|'
     r'TrueHD[\s.]?(?:Atmos)?|Atmos|FLAC|MP3|OPUS)\b', re.I
 )
-# Language — spelled out OR abbreviated (Hin, Tel, Tam, Eng, etc.)
 _LANG_RE = re.compile(
     r'\b(Hindi|Hin|Telugu|Tel|Tamil|Tam|English|Eng|Kannada|Kan|Malayalam|Mal|'
     r'Bengali|Ben|Marathi|Mar|Punjabi|Pun|Gujarati|Guj|Urdu|Urd|'
     r'Korean|Kor|Japanese|Jpn|Chinese|Chi|Spanish|Spa|French|Fra|German|Ger|'
     r'Arabic|Ara|Russian|Rus|Italian|Ita|Portuguese|Por)\b', re.I
 )
-# Dual / Multi audio markers
 _MULTI_RE = re.compile(r'\b(Dual[\s.]?Audio|Multi[\s.]?Audio|DUAL|MULTI)\b', re.I)
 
-# Season  — S01 / Season 1 / S1
+# Season: S01 / Season 1 / S1  — must be followed by non-digit or end
 _SEASON_RE = re.compile(
-    r'\b(?:S|Season\s*)0*(\d{1,2})\b', re.I
+    r'\b(?:S|Season\s*)0*(\d{1,2})(?!\d)', re.I
 )
-# Episode range  — E01 / E01-E13 / E01E13 / Ep01
+# Episode: E01 / e10 / Ep01 — also catches SxxExx glued together
+# Matches single: E10  or range: E01-E13 / E01E13 / E01 to E13
+_EP_SINGLE_RE = re.compile(
+    r'(?:^|[\s.\-_])E0*(\d{1,3})(?!\d)', re.I
+)
 _EP_RANGE_RE = re.compile(
-    r'\b(?:E|Ep|Episode\s*)0*(\d{1,3})(?:[.\s-]*(?:to|[-–])?\s*(?:E|Ep)?0*(\d{1,3}))?\b',
+    r'E0*(\d{1,3})(?:[.\s_-]*(?:to|[-–])\s*E?0*(\d{1,3})|\s*E0*(\d{1,3}))',
     re.I
 )
-# COMBINED / COMPLETE  → all episodes packed in one file
-_COMBINED_RE = re.compile(
-    r'\b(COMBINED|COMPLETE|FULL\s*SEASON|ALL\s*EPISODES?)\b', re.I
+# Glued SxxExx pattern e.g. S06E10 or S06e10
+_SXEX_RE = re.compile(
+    r'\bS0*(\d{1,2})E0*(\d{1,3})(?:[.\s_-]*(?:E0*(\d{1,3})|to\s*E?0*(\d{1,3})))?\b',
+    re.I
 )
-# Subtitles
+_COMBINED_RE = re.compile(
+    r'\b(COMBINED|COMPLETE|FULL[\s.]?SEASON|ALL[\s.]?EPISODES?)\b', re.I
+)
 _ESUB_RE = re.compile(r'\b(ESub|E\.?Sub|Hardsub|Hard\.?Sub|Sub(?:bed)?)\b', re.I)
 
 # Normalise language abbreviations → full name
@@ -130,24 +135,19 @@ class FileMeta:
     # ── Derived display helpers ──────────────────────────────────────────────
 
     def episode_str(self) -> str:
-        """Human-readable episode tag: E01, E01-E13, COMBINED, etc."""
+        """Human-readable: Episode 10, Episode 1-13, Combined (E01-E13)"""
         if self.is_combined:
-            if self.ep_start and self.ep_end:
-                return f"E{self.ep_start:02d}-E{self.ep_end:02d} [COMBINED]"
-            return "COMBINED"
+            if self.ep_start and self.ep_end and self.ep_end != self.ep_start:
+                return f"Combined (E{self.ep_start:02d}-E{self.ep_end:02d})"
+            return "Combined"
         if self.ep_start is None:
             return ""
         if self.ep_end and self.ep_end != self.ep_start:
-            return f"E{self.ep_start:02d}-E{self.ep_end:02d}"
-        return f"E{self.ep_start:02d}"
+            return f"Episode {self.ep_start}-{self.ep_end}"
+        return f"Episode {self.ep_start}"
 
     def season_str(self) -> str:
-        return f"S{self.season:02d}" if self.season else ""
-
-    def series_tag(self) -> str:
-        """e.g.  S02 E01-E05 [COMBINED]  or  S01 E03"""
-        parts = [p for p in [self.season_str(), self.episode_str()] if p]
-        return " ".join(parts)
+        return f"Season {self.season}" if self.season else ""
 
     def lang_str(self) -> str:
         if self.is_multi:
@@ -158,21 +158,23 @@ class FileMeta:
 
     def badge(self) -> str:
         """
-        Compact one-line badge for button labels / captions.
-        e.g.  1080p | NF WEB-DL | Hindi+Telugu | S02 COMBINED | 10bit x265
+        Format: Name | Season X | Episode Y | 720p | NF WEB-DL | Hindi+Telugu | 10bit x265
+        (Name excluded here — added by caller)
         """
         parts = []
+        if self.season_str():
+            parts.append(self.season_str())
+        ep = self.episode_str()
+        if ep:
+            parts.append(ep)
         if self.quality:
             parts.append(self.quality)
-        plat = " ".join(filter(None, [self.platform, self.source]))
-        if plat:
-            parts.append(plat)
+        plat_src = " ".join(filter(None, [self.platform, self.source]))
+        if plat_src:
+            parts.append(plat_src)
         lang = self.lang_str()
         if lang:
             parts.append(lang)
-        st = self.series_tag()
-        if st:
-            parts.append(st)
         extras = " ".join(filter(None, [self.hdr, self.codec]))
         if extras:
             parts.append(extras)
@@ -259,26 +261,34 @@ def parse_file(text: str) -> FileMeta:
             cleaned_langs.append(norm)
     meta.languages = cleaned_langs
 
-    # ── Season ────────────────────────────────────────────────────────────────
-    season_m = _SEASON_RE.search(normalised)
-    if season_m:
-        meta.season = int(season_m.group(1))
+    # ── Season + Episode (handle glued S06E10 first) ─────────────────────────
+    sxex = _SXEX_RE.search(normalised)
+    if sxex:
+        meta.season   = int(sxex.group(1))
+        meta.ep_start = int(sxex.group(2))
+        # range end can be group 3 or 4
+        end = sxex.group(3) or sxex.group(4)
+        meta.ep_end   = int(end) if end else meta.ep_start
+    else:
+        season_m = _SEASON_RE.search(normalised)
+        if season_m:
+            meta.season = int(season_m.group(1))
 
-    # ── Episodes ──────────────────────────────────────────────────────────────
+        ep_matches = list(_EP_RANGE_RE.finditer(normalised))
+        if not ep_matches:
+            ep_matches = list(_EP_SINGLE_RE.finditer(normalised))
+            if ep_matches:
+                meta.ep_start = int(ep_matches[0].group(1))
+                meta.ep_end   = int(ep_matches[-1].group(1)) if len(ep_matches) > 1 else meta.ep_start
+        else:
+            first = ep_matches[0]
+            meta.ep_start = int(first.group(1))
+            end = first.group(2) or first.group(3)
+            meta.ep_end   = int(end) if end else meta.ep_start
+
+    # ── COMBINED ──────────────────────────────────────────────────────────────
     if _COMBINED_RE.search(normalised):
         meta.is_combined = True
-
-    ep_matches = list(_EP_RANGE_RE.finditer(normalised))
-    if ep_matches:
-        first = ep_matches[0]
-        meta.ep_start = int(first.group(1))
-        if first.group(2):
-            meta.ep_end = int(first.group(2))
-        elif len(ep_matches) > 1:
-            # multiple E tokens — take last as ep_end
-            meta.ep_end = int(ep_matches[-1].group(1))
-        else:
-            meta.ep_end = meta.ep_start
 
     # ── Subtitles ─────────────────────────────────────────────────────────────
     meta.has_esub = bool(_ESUB_RE.search(normalised))
@@ -290,34 +300,43 @@ def parse_file(text: str) -> FileMeta:
 
 
 def _build_clean_title(normalised: str, meta: FileMeta) -> str:
-    """Strip everything after (and including) the year or the first
-    technical token, leaving just the movie / series name."""
+    """
+    Strip everything from the first technical token onward, leaving the title.
+    Priority cut points: year → SxxExx → season marker → first junk token.
+    """
     s = normalised
 
-    # Cut at year
+    # 1. Cut at year (most reliable boundary)
     if meta.year:
-        idx = s.find(meta.year)
-        if idx > 0:
+        idx = s.lower().find(meta.year)
+        if idx > 2:
             s = s[:idx]
 
-    # Cut at first quality/source/codec/platform token if no year cut
-    if meta.year is None:
-        cut = _JUNK_RE.search(s)
-        if cut:
-            s = s[:cut.start()]
+    # 2. Cut at glued SxxExx  (e.g.  "Cobra Kai S06E10 ...")
+    sxex_m = _SXEX_RE.search(s)
+    if sxex_m and sxex_m.start() > 0:
+        s = s[:sxex_m.start()]
 
-    # Cut at season marker (e.g. " S02 ")
-    if meta.season:
-        season_pat = re.compile(r'\bS0*' + str(meta.season) + r'\b', re.I)
+    # 3. Cut at standalone season marker  "S01" / "Season 1"
+    elif meta.season:
+        season_pat = re.compile(
+            r'(?:^|[\s.\-_(])(?:S|Season\s*)0*' + str(meta.season) + r'(?!\d)',
+            re.I
+        )
         sm = season_pat.search(s)
-        if sm:
+        if sm and sm.start() > 0:
             s = s[:sm.start()]
 
-    # Strip leftover brackets, punctuation, short noise tokens
+    # 4. Cut at the first technical junk token (quality/source/platform/codec)
+    junk_m = _JUNK_RE.search(s)
+    if junk_m and junk_m.start() > 0:
+        s = s[:junk_m.start()]
+
+    # Clean up brackets, punctuation, trailing noise
     s = re.sub(r'[\[\](){}~^]', ' ', s)
-    s = re.sub(r'\s*[-–:]\s*$', '', s)      # trailing dash/colon
+    s = re.sub(r'\s*[-–:]\s*$', '', s)
     s = re.sub(r'\s{2,}', ' ', s)
     s = s.strip(' .-_')
 
-    # Capitalise words
+    # Title-case
     return ' '.join(w.capitalize() for w in s.split()) if s else ""

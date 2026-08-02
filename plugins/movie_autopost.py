@@ -433,76 +433,86 @@ async def _fetch_poster_bytes(url: str) -> Optional[bytes]:
 
 
 async def _build_preview_caption(meta: Optional[dict], file_name: str) -> str:
-    if not meta:
-        from file_parser import parse_file
-        m = parse_file(file_name)
-        return f"<b>🎬 {m.clean_title or clean_filename(file_name)}</b>\n<code>{m.badge()}</code>" if m.badge() else f"<b>🎬 {clean_filename(file_name)}</b>"
-
     from file_parser import parse_file
-    # Re-parse from stored fields or raw filename for badge
-    parsed = parse_file(f"{file_name} {meta.get('quality','') or ''} {meta.get('source','') or ''}")
-    # Prefer stored parsed fields over re-parsing
-    quality  = meta.get("quality")  or parsed.quality  or ""
-    source   = meta.get("source")   or parsed.source   or ""
-    platform = meta.get("platform") or parsed.platform or ""
-    codec    = meta.get("codec")    or parsed.codec    or ""
-    hdr      = meta.get("hdr")      or parsed.hdr      or ""
-    season   = meta.get("season")
-    ep_start = meta.get("ep_start")
-    ep_end   = meta.get("ep_end")
-    combined = meta.get("is_combined", False)
-    langs    = meta.get("languages") or parsed.languages or []
-    is_multi = meta.get("is_multi",   parsed.is_multi)
-    has_esub = meta.get("has_esub",   parsed.has_esub)
 
-    title    = meta.get("title") or clean_filename(file_name)
-    year     = meta.get("year", "")
-    rating   = meta.get("rating", "")
-    genres   = ", ".join((meta.get("genres") or [])[:3])
-    director = meta.get("director", "")
-    overview = (meta.get("overview") or "")[:200]
-    cat      = CATEGORY_LABELS.get(meta.get("category", "other"), "🎞️ Other")
+    parsed = parse_file(f"{file_name} "
+                        f"{meta.get('quality','') or ''} "
+                        f"{meta.get('source','') or ''}" if meta else file_name)
 
-    # Series tag
+    # Prefer stored fields, fall back to freshly parsed
+    title    = (meta or {}).get("title") or parsed.clean_title or clean_filename(file_name)
+    year     = (meta or {}).get("year")  or parsed.year or ""
+    quality  = (meta or {}).get("quality")  or parsed.quality  or ""
+    source   = (meta or {}).get("source")   or parsed.source   or ""
+    platform = (meta or {}).get("platform") or parsed.platform or ""
+    codec    = (meta or {}).get("codec")    or parsed.codec    or ""
+    hdr      = (meta or {}).get("hdr")      or parsed.hdr      or ""
+    langs    = (meta or {}).get("languages") or parsed.languages or []
+    is_multi = (meta or {}).get("is_multi",   parsed.is_multi)
+    has_esub = (meta or {}).get("has_esub",   parsed.has_esub)
+    season   = (meta or {}).get("season")   or parsed.season
+    ep_start = (meta or {}).get("ep_start") or parsed.ep_start
+    ep_end   = (meta or {}).get("ep_end")   or parsed.ep_end
+    combined = (meta or {}).get("is_combined", parsed.is_combined)
+
+    rating   = (meta or {}).get("rating", "")
+    genres   = ", ".join(((meta or {}).get("genres") or [])[:3])
+    director = (meta or {}).get("director", "")
+    overview = ((meta or {}).get("overview") or "")[:200]
+
+    # ── Build lines ──────────────────────────────────────────────────────────
+    title_line = f"<b>🎬 {title}</b>"
+    if year:
+        title_line += f"  <code>({year})</code>"
+
+    lines = [title_line]
+
+    # Series info line
     series_parts = []
     if season:
-        series_parts.append(f"S{int(season):02d}")
+        series_parts.append(f"Season {season}")
     if combined:
-        series_parts.append("COMBINED" if not ep_start else
-            f"E{int(ep_start):02d}-E{int(ep_end or ep_start):02d} [ALL]")
+        if ep_start and ep_end and ep_end != ep_start:
+            series_parts.append(f"Combined (E{int(ep_start):02d}–E{int(ep_end):02d})")
+        else:
+            series_parts.append("Combined")
     elif ep_start:
-        ep_str = f"E{int(ep_start):02d}"
+        ep_str = f"Episode {ep_start}"
         if ep_end and ep_end != ep_start:
-            ep_str += f"-E{int(ep_end):02d}"
+            ep_str = f"Episode {ep_start}–{ep_end}"
         series_parts.append(ep_str)
-    series_tag = " ".join(series_parts)
+    if series_parts:
+        lines.append("📺 " + " | ".join(series_parts))
 
-    # Language string
+    # Tech info line
+    tech_parts = []
+    if quality:
+        tech_parts.append(quality)
+    plat_src = " ".join(filter(None, [platform, source]))
+    if plat_src:
+        tech_parts.append(plat_src)
     if is_multi:
-        lang_str = "Multi Audio"
+        tech_parts.append("Multi Audio")
     elif langs:
-        lang_str = " + ".join(langs[:3])
-    else:
-        lang_str = ""
+        tech_parts.append(" + ".join(langs[:3]))
+    extras = " ".join(filter(None, [hdr, codec]))
+    if extras:
+        tech_parts.append(extras)
+    if has_esub:
+        tech_parts.append("ESub")
+    if tech_parts:
+        lines.append("🎞 " + " | ".join(tech_parts))
 
-    # Tech badge line
-    tech_parts = [p for p in [quality, " ".join(filter(None,[platform, source])), lang_str, series_tag, " ".join(filter(None,[hdr, codec]))] if p]
-    tech_line = " | ".join(tech_parts)
-
-    lines = [f"<b>🎬 {title}</b>  <code>({year})</code>" if year else f"<b>🎬 {title}</b>"]
-    if tech_line:
-        lines.append(f"<code>{tech_line}</code>")
+    # Metadata lines (no category)
     if rating:
-        lines.append(f"⭐ <b>{rating}</b>/10")
+        lines.append(f"⭐ IMDb: <b>{rating}</b>/10")
     if genres:
         lines.append(f"🎭 {genres}")
     if director:
-        lines.append(f"🎬 Dir: {director}")
-    lines.append(f"📂 {cat}")
-    if has_esub:
-        lines.append("💬 ESub")
+        lines.append(f"🎬 Director: {director}")
     if overview:
         lines.append(f"\n<i>{overview}…</i>")
+
     return "\n".join(lines)
 
 
