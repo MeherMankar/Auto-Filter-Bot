@@ -162,7 +162,24 @@ async def enrich_file(file_id: str, file_name: str, file_size: int,
 
         await upsert_movie_meta(file_id, doc)
 
-        # ── Part-group detection ──────────────────────────────────────────────
+        # ── Series group registration (episodes of same show+season) ─────────
+        if meta.season is not None or meta.ep_start is not None:
+            from database.movie_db import register_episode
+            await register_episode(
+                file_id    = file_id,
+                show_title = title,
+                season     = meta.season,
+                ep_num     = meta.ep_start,
+                ep_end     = meta.ep_end,
+                is_combined= meta.is_combined,
+                quality    = meta.quality or "",
+                source     = meta.source  or "",
+                platform   = meta.platform or "",
+                languages  = meta.languages or [],
+            )
+            LOGGER.info(f"Episode registered in series group for '{title}' S{meta.season}.")
+
+        # ── Part-group detection (multi-part movies) ──────────────────────────
         part_num = _extract_part_number(file_name)
         if part_num is not None and title:
             await register_part_group(title, [file_id])

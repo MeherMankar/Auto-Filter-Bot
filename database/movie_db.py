@@ -40,8 +40,10 @@ async def ensure_indexes():
         await movie_meta_col.create_index([("cast", 1)])
         await movie_meta_col.create_index([("category", 1)])
         await movie_meta_col.create_index([("part_group_id", 1)])
+        await movie_meta_col.create_index([("series_id", 1)])
         await part_groups_col.create_index([("group_id", 1)], unique=True)
         await credits_col.create_index([("user_id", 1)], unique=True)
+        await ensure_series_indexes()
         LOGGER.info("movie_db indexes ensured.")
     except Exception as e:
         LOGGER.error(f"movie_db index error: {e}")
@@ -410,3 +412,125 @@ def auto_categorize(text: str) -> str:
             if kw in text_lower:
                 return cat
     return "other"
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# SERIES GROUPS  — group all episodes of the same show+season into one post
+# ═══════════════════════════════════════════════════════════════════════════════
+
+series_groups_col = _db["movie_series_groups"]
+
+
+async def ensure_series_indexes():
+    try:
+        await series_groups_col.create_index([("series_id", 1)], unique=True)
+        await series_groups_col.create_index([("show_title", 1), ("season", 1)])
+    except Exception as e:
+        LOGGER.error(f"series_groups index error: {e}")
+
+
+def _make_series_id(show_title: str, season: Optional[int]) -> str:
+    """Stable key for a show+season combination."""
+    clean = re.sub(r'[^a-z0-9]', '', show_title.lower())
+    s = str(season) if season else "0"
+    return hashlib.md5(f"{clean}_s{s}".encode()).hexdigest()[:14]
+
+
+async def register_episode(
+    file_id: str,
+    show_title: str,
+    season: Optional[int],
+    ep_num: Optional[int],
+    ep_end: Optional[int],
+    is_combined: bool,
+    quality: str,
+    source: str,
+    platform: str,
+    languages: List[str],
+) -> str:
+    """
+    Register one episode (or combined pack) into its series group.
+    Returns the series_id.
+    """
+    series_id = _make_series_id(show_title, season)
+
+    episode_entry = {
+        "file_id":    file_id,
+        "ep_num":     ep_num,
+        "ep_end":     ep_end,
+        "is_combined":is_combined,
+        "quality":    quality,
+        "source":     source,
+        "platform":   platform,
+        "languages":  languages,
+    }
+
+    try:
+        await series_groups_col.update_one(
+            {"series_id": series_id},
+            {
+                "$setOnInsert": {
+                    "series_id":   series_id,
+                    "show_title":  show_title,
+                    "season":      season,
+                    "preview_posted":   False,
+                    "preview_msg_id":   None,
+                    "preview_chat_id":  None,
+                    "created_at":  datetime.now(timezone.utc),
+                },
+                "$addToSet": {"episodes": episode_entry},
+                "$set": {"updated_at": datetime.now(timezone.utc)},
+            },
+            upsert=True,
+        )
+        # Tag the movie_meta doc with this series_id
+        await movie_meta_col.update_one(
+            {"file_id": file_id},
+            {"$set": {"series_id": series_id}},
+        )
+    except Exception as e:
+        LOGGER.error(f"register_episode error: {e}")
+
+    return series_id
+
+
+async def get_series_group(series_id: str) -> Optional[Dict]:
+    try:
+        return await series_groups_col.find_one({"series_id": series_id})
+    except Exception as e:
+        LOGGER.error(f"get_series_group error: {e}")
+        return None
+
+
+async def get_series_by_file(file_id: str) -> Optional[Dict]:
+    """Look up a series group given any file_id belonging to it."""
+    try:
+        meta = await movie_meta_col.find_one({"file_id": file_id}, {"series_id": 1})
+        if meta and meta.get("series_id"):
+            return await get_series_group(meta["series_id"])
+    except Exception as e:
+        LOGGER.error(f"get_series_by_file error: {e}")
+    return None
+
+
+async def mark_series_posted(series_id: str, msg_id: int, chat_id: int):
+    """Store the channel message ID so later episodes can edit it."""
+    try:
+        await series_groups_col.update_one(
+            {"series_id": series_id},
+            {"$set": {
+                "preview_posted":  True,
+                "preview_msg_id":  msg_id,
+                "preview_chat_id": chat_id,
+            }},
+        )
+        # Also mark all episode file_ids as preview_posted
+        grp = await get_series_group(series_id)
+        if grp:
+            fids = [e["file_id"] for e in grp.get("episodes", [])]
+            if fids:
+                await movie_meta_col.update_many(
+                    {"file_id": {"$in": fids}},
+                    {"$set": {"preview_posted": True}},
+                )
+    except Exception as e:
+        LOGGER.error(f"mark_series_posted error: {e}")

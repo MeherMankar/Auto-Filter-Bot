@@ -44,6 +44,7 @@ from info import (
     MOVIE_UPDATE_CHANNEL,
     PROTECT_CONTENT, AUTO_DELETE_TIME,
     UPDATE_CHANNEL_LNK,
+    MULTIPLE_DB,
 )
 from utils import temp, clean_filename, get_size, fetch_tmdb_data, get_best_visual
 from database.ia_filterdb import save_file, Media, Media2, unpack_new_file_id
@@ -432,6 +433,186 @@ async def _fetch_poster_bytes(url: str) -> Optional[bytes]:
     return None
 
 
+async def _fetch_series_poster(meta: Optional[dict], title: str) -> Optional[bytes]:
+    """Try to get a poster: stored URL → TMDB → None."""
+    img_bytes = None
+    if meta:
+        for url_key in ("poster", "backdrop"):
+            url = meta.get(url_key)
+            if url:
+                img_bytes = await _fetch_poster_bytes(url)
+                if img_bytes:
+                    return img_bytes
+    # TMDB fallback
+    try:
+        year = (meta or {}).get("year")
+        tmdb = await fetch_tmdb_data(title, year)
+        if tmdb:
+            vis = await get_best_visual(tmdb)
+            if vis:
+                img_bytes = await _fetch_poster_bytes(vis)
+            if not img_bytes and tmdb.get("poster_url"):
+                img_bytes = await _fetch_poster_bytes(tmdb["poster_url"])
+    except Exception:
+        pass
+    return img_bytes
+
+
+async def _send_preview(
+    client: Client,
+    caption: str,
+    buttons: InlineKeyboardMarkup,
+    img_bytes: Optional[bytes],
+):
+    """Send a preview photo to MOVIE_UPDATE_CHANNEL. Returns sent message."""
+    try:
+        if img_bytes:
+            buf = io.BytesIO(img_bytes)
+            buf.name = "poster.jpg"
+            return await client.send_photo(
+                chat_id=MOVIE_UPDATE_CHANNEL,
+                photo=buf,
+                caption=caption,
+                reply_markup=buttons,
+                parse_mode=ParseMode.HTML,
+            )
+        return await client.send_photo(
+            chat_id=MOVIE_UPDATE_CHANNEL,
+            photo=DEFAULT_POSTER_URL,
+            caption=caption,
+            reply_markup=buttons,
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception as e:
+        LOGGER.error(f"_send_preview error: {e}")
+        return None
+
+
+async def _build_series_caption_buttons(
+    series_grp: dict,
+    meta: Optional[dict],
+    client: Client,
+) -> tuple:
+    """
+    Build caption + inline buttons for a series group post.
+    One button per episode: e.g.  [▶️ Episode 1 · 720p]  [▶️ Episode 2 · 720p]
+    Combined packs show as:        [📦 All Episodes (E01–E10) · 720p]
+    """
+    show_title = series_grp.get("show_title", "Unknown")
+    season     = series_grp.get("season")
+    episodes   = sorted(
+        series_grp.get("episodes", []),
+        key=lambda e: (e.get("ep_num") or 0)
+    )
+
+    # ── Caption ───────────────────────────────────────────────────────────────
+    title_line = f"<b>📺 {show_title}</b>"
+    if season:
+        title_line += f"  —  Season {season}"
+
+    # Collect unique qualities from episodes
+    qualities = list(dict.fromkeys(
+        e.get("quality") or "" for e in episodes if e.get("quality")
+    ))
+    platforms = list(dict.fromkeys(
+        " ".join(filter(None, [e.get("platform"), e.get("source")])).strip()
+        for e in episodes
+    ))
+    langs = list(dict.fromkeys(
+        " + ".join(e.get("languages") or []) for e in episodes if e.get("languages")
+    ))
+
+    tech_parts = []
+    if qualities:
+        tech_parts.append(" / ".join(qualities[:3]))
+    if platforms and platforms[0]:
+        tech_parts.append(platforms[0])
+    if langs and langs[0]:
+        tech_parts.append(langs[0])
+
+    ep_nums = [e.get("ep_num") for e in episodes if e.get("ep_num") is not None]
+    ep_range = ""
+    if ep_nums:
+        mn, mx = min(ep_nums), max(ep_nums)
+        ep_range = f"Episodes {mn}–{mx}" if mn != mx else f"Episode {mn}"
+        ep_range += f"  ({len(episodes)} file{'s' if len(episodes)>1 else ''})"
+
+    caption_lines = [title_line]
+    if ep_range:
+        caption_lines.append(f"📺 {ep_range}")
+    if tech_parts:
+        caption_lines.append("🎞 " + " | ".join(tech_parts))
+
+    # TMDB extras
+    if meta:
+        if meta.get("rating"):
+            caption_lines.append(f"⭐ IMDb: <b>{meta['rating']}</b>/10")
+        if meta.get("genres"):
+            caption_lines.append("🎭 " + ", ".join(meta["genres"][:3]))
+        if meta.get("director"):
+            caption_lines.append(f"🎬 Director: {meta['director']}")
+        overview = (meta.get("overview") or "")[:180]
+        if overview:
+            caption_lines.append(f"\n<i>{overview}…</i>")
+
+    caption = "\n".join(caption_lines)
+
+    # ── Buttons — one per episode/file ────────────────────────────────────────
+    rows = []
+    for ep in episodes:
+        fid      = ep.get("file_id", "")
+        ep_num   = ep.get("ep_num")
+        ep_end   = ep.get("ep_end")
+        combined = ep.get("is_combined", False)
+        quality  = ep.get("quality", "")
+
+        if combined:
+            if ep_num and ep_end and ep_end != ep_num:
+                label = f"📦 E{ep_num:02d}–E{ep_end:02d} All · {quality}"
+            else:
+                label = f"📦 Combined · {quality}"
+        elif ep_num is not None:
+            label = f"▶️ Episode {ep_num}"
+            if ep_end and ep_end != ep_num:
+                label = f"▶️ Episode {ep_num}–{ep_end}"
+            if quality:
+                label += f" · {quality}"
+        else:
+            label = f"▶️ Get · {quality}" if quality else "▶️ Get File"
+
+        rows.append([InlineKeyboardButton(
+            label[:60],
+            url=f"https://t.me/{temp.U_NAME}?start=file_0_{fid}",
+        )])
+
+    buttons = InlineKeyboardMarkup(rows) if rows else InlineKeyboardMarkup([[
+        InlineKeyboardButton("▶️ Get Files", url=f"https://t.me/{temp.U_NAME}")
+    ]])
+    return caption, buttons
+
+
+async def _build_movie_caption_buttons(
+    meta: Optional[dict],
+    file_id: str,
+    file_name: str,
+) -> tuple:
+    """Caption + button for a standalone movie."""
+    caption = await _build_preview_caption(meta, file_name)
+    grp_id  = (meta or {}).get("part_group_id")
+    if grp_id:
+        btn = InlineKeyboardMarkup([[
+            InlineKeyboardButton("📦 Get All Parts", callback_data=f"getgrp:{grp_id}")
+        ]])
+    else:
+        btn = InlineKeyboardMarkup([[
+            InlineKeyboardButton(
+                "🎬 Get File",
+                url=f"https://t.me/{temp.U_NAME}?start=file_0_{file_id}",
+            )
+        ]])
+    return caption, btn
+
+
 async def _build_preview_caption(meta: Optional[dict], file_name: str) -> str:
     from file_parser import parse_file
 
@@ -517,110 +698,88 @@ async def _build_preview_caption(meta: Optional[dict], file_name: str) -> str:
 
 
 async def _post_one_preview(client: Client, file_id: str, file_name: str, chat_id: int) -> bool:
-    """Post a single preview card. Returns True on success."""
+    """
+    Post a preview card for a file.
+    - Series files (has season/episode): group ALL known episodes into ONE post.
+      If a post already exists for that series+season, EDIT it to add the new episode.
+    - Movies / combined packs: single post as before.
+    Returns True on success.
+    """
     try:
+        from database.movie_db import (
+            get_series_by_file, mark_series_posted,
+            series_groups_col, movie_meta_col,
+        )
+
         meta = await get_movie_meta(file_id)
+        series_grp = await get_series_by_file(file_id)
 
-        # Part-group dedup: only post once per group
-        grp_id = (meta or {}).get("part_group_id")
-        if grp_id:
-            grp = await get_part_group(grp_id)
-            if grp and grp.get("preview_posted"):
-                # Update button on existing post if msg_id stored
-                prev_msg_id = grp.get("preview_msg_id")
-                if prev_msg_id:
-                    part_count = len(grp.get("file_ids", []))
-                    try:
-                        await client.edit_message_reply_markup(
-                            chat_id=MOVIE_UPDATE_CHANNEL,
-                            message_id=prev_msg_id,
-                            reply_markup=InlineKeyboardMarkup([[
-                                InlineKeyboardButton(
-                                    f"📦 Get All ({part_count} parts)",
-                                    callback_data=f"getgrp:{grp_id}",
-                                )
-                            ]]),
-                        )
-                    except Exception:
-                        pass
-                return True  # skip duplicate post, count as "posted"
+        # ── SERIES: group all episodes ────────────────────────────────────────
+        if series_grp:
+            series_id = series_grp["series_id"]
+            episodes  = sorted(
+                series_grp.get("episodes", []),
+                key=lambda e: (e.get("ep_num") or 0)
+            )
+            if not episodes:
+                return False
 
-        caption = await _build_preview_caption(meta, file_name)
+            show_title = series_grp.get("show_title", clean_filename(file_name))
+            season     = series_grp.get("season")
+            prev_msg_id  = series_grp.get("preview_msg_id")
+            prev_chat_id = series_grp.get("preview_chat_id")
 
-        # Poster image
-        img_bytes: Optional[bytes] = None
-        if meta:
-            poster_url = meta.get("poster") or meta.get("backdrop")
-            if poster_url:
-                img_bytes = await _fetch_poster_bytes(poster_url)
-            if not img_bytes:
-                # Try TMDB via our existing helper
-                title = meta.get("title") or clean_filename(file_name)
-                year  = meta.get("year")
+            caption, buttons = await _build_series_caption_buttons(
+                series_grp, meta, client
+            )
+
+            # ── Already posted → EDIT the existing message ───────────────────
+            if series_grp.get("preview_posted") and prev_msg_id and prev_chat_id:
                 try:
-                    tmdb = await fetch_tmdb_data(title, year)
-                    if tmdb:
-                        vis = await get_best_visual(tmdb)
-                        if vis:
-                            img_bytes = await _fetch_poster_bytes(vis)
-                        if not img_bytes and tmdb.get("poster_url"):
-                            img_bytes = await _fetch_poster_bytes(tmdb["poster_url"])
-                except Exception:
-                    pass
+                    await client.edit_message_caption(
+                        chat_id    = prev_chat_id,
+                        message_id = prev_msg_id,
+                        caption    = caption,
+                        reply_markup = buttons,
+                        parse_mode = ParseMode.HTML,
+                    )
+                    LOGGER.info(f"Edited series post {prev_msg_id} for {show_title}")
+                    # Mark this specific episode as posted
+                    await movie_meta_col.update_one(
+                        {"file_id": file_id},
+                        {"$set": {"preview_posted": True}},
+                    )
+                    return True
+                except Exception as e:
+                    LOGGER.warning(f"Series post edit failed: {e} — will repost")
 
-        # "Get File" button
-        btn = InlineKeyboardMarkup([[
-            InlineKeyboardButton(
-                "🎬 Get File",
-                url=f"https://t.me/{temp.U_NAME}?start=file_{chat_id}_{file_id}",
-            )
-        ]])
-        if grp_id:
-            btn = InlineKeyboardMarkup([[
-                InlineKeyboardButton(
-                    "📦 Get All Parts",
-                    callback_data=f"getgrp:{grp_id}",
-                )
-            ]])
+            # ── First post for this series ────────────────────────────────────
+            img_bytes = await _fetch_series_poster(meta, show_title)
+            sent = await _send_preview(client, caption, buttons, img_bytes)
+            if sent:
+                await mark_series_posted(series_id, sent.id, MOVIE_UPDATE_CHANNEL)
+                LOGGER.info(f"Series post created for {show_title} S{season} (msg {sent.id})")
+                return True
+            return False
 
-        if img_bytes:
-            buf = io.BytesIO(img_bytes)
-            buf.name = "poster.jpg"
-            sent = await client.send_photo(
-                chat_id=MOVIE_UPDATE_CHANNEL,
-                photo=buf,
-                caption=caption,
-                reply_markup=btn,
-                parse_mode=ParseMode.HTML,
-            )
-        else:
-            sent = await client.send_photo(
-                chat_id=MOVIE_UPDATE_CHANNEL,
-                photo=DEFAULT_POSTER_URL,
-                caption=caption,
-                reply_markup=btn,
-                parse_mode=ParseMode.HTML,
-            )
+        # ── MOVIE / COMBINED: single post ─────────────────────────────────────
+        if meta and meta.get("preview_posted"):
+            return True  # already posted, skip
 
-        # Mark as posted in movie_meta
-        await upsert_movie_meta(file_id, {"preview_posted": True})
-
-        # Store msg_id on part group so later parts can update the button
-        if grp_id:
-            from database.movie_db import part_groups_col
-            await part_groups_col.update_one(
-                {"group_id": grp_id},
-                {"$set": {"preview_posted": True, "preview_msg_id": sent.id}},
-            )
-
-        return True
+        caption, buttons = await _build_movie_caption_buttons(meta, file_id, file_name)
+        img_bytes = await _fetch_series_poster(meta, clean_filename(file_name))
+        sent = await _send_preview(client, caption, buttons, img_bytes)
+        if sent:
+            await upsert_movie_meta(file_id, {"preview_posted": True})
+            return True
+        return False
 
     except FloodWait as fw:
         LOGGER.warning(f"auto-poster FloodWait {fw.value}s")
         await asyncio.sleep(fw.value)
         return False
     except Exception as e:
-        LOGGER.error(f"auto-poster _post_one_preview error: {e}")
+        LOGGER.error(f"_post_one_preview error: {e}")
         return False
 
 
@@ -657,22 +816,48 @@ async def _auto_poster_loop(client: Client) -> None:
                 continue
 
             # Find next unposted video from movie_meta
-            from database.movie_db import movie_meta_col
-            doc = await movie_meta_col.find_one(
-                {"preview_posted": {"$ne": True}},
-                sort=[("updated_at", 1)],
-            )
+            from database.movie_db import movie_meta_col, series_groups_col
 
-            if not doc:
-                # Fallback: pick from main Media collection, oldest first
-                media_doc = await Media.find_one({})
-                if media_doc:
-                    file_id   = str(media_doc.file_id)
-                    file_name = media_doc.file_name or ""
+            unposted_series = None  # track for failure handling below
+
+            # Prefer: series groups with unposted episodes first, then standalone movies
+            # Try an unposted series group first
+            unposted_series = await series_groups_col.find_one(
+                {"preview_posted": {"$ne": True}},
+                sort=[("created_at", 1)],
+            )
+            if unposted_series:
+                # pick the first episode file_id from this series group
+                eps = unposted_series.get("episodes", [])
+                if eps:
+                    file_id   = eps[0]["file_id"]
+                    file_name = (await movie_meta_col.find_one({"file_id": file_id}) or {}).get("file_name", "")
                 else:
-                    await asyncio.sleep(600)
+                    # empty group — mark posted and skip
+                    await series_groups_col.update_one(
+                        {"series_id": unposted_series["series_id"]},
+                        {"$set": {"preview_posted": True}},
+                    )
+                    await asyncio.sleep(2)
                     continue
             else:
+                # No unposted series — look for standalone (non-series) movies
+                doc = await movie_meta_col.find_one(
+                    {
+                        "preview_posted": {"$ne": True},
+                        "series_id": {"$exists": False},
+                    },
+                    sort=[("updated_at", 1)],
+                )
+                if not doc:
+                    # Absolute fallback: any unposted file
+                    doc = await movie_meta_col.find_one(
+                        {"preview_posted": {"$ne": True}},
+                        sort=[("updated_at", 1)],
+                    )
+                if not doc:
+                    await asyncio.sleep(600)
+                    continue
                 file_id   = doc["file_id"]
                 file_name = doc.get("file_name", "")
 
@@ -689,6 +874,12 @@ async def _auto_poster_loop(client: Client) -> None:
             else:
                 # Mark as posted to avoid looping on failures
                 await upsert_movie_meta(file_id, {"preview_posted": True})
+                # If it was a series, mark the whole group
+                if unposted_series:
+                    await series_groups_col.update_one(
+                        {"series_id": unposted_series["series_id"]},
+                        {"$set": {"preview_posted": True}},
+                    )
                 await asyncio.sleep(5)
 
         except asyncio.CancelledError:
@@ -773,3 +964,86 @@ async def cmd_autopost(client: Client, message: Message):
 
     else:
         await message.reply_text("Unknown subcommand. Use: on / off / reset / now")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# /backfill — enrich all existing DB files (one-time admin command)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@Client.on_message(filters.command("backfill") & filters.user(ADMINS))
+async def cmd_backfill(client: Client, message: Message):
+    """
+    Re-run enrichment on all files already in the Media DB.
+    This populates movie_meta, series_groups, and part_groups
+    for files indexed before the new pipeline was active.
+
+    Usage:  /backfill          — process all files
+            /backfill 500      — process only the first 500
+    """
+    args   = message.command[1:]
+    limit  = int(args[0]) if args and args[0].isdigit() else 0
+
+    status = await message.reply_text("⏳ <b>Backfill starting…</b>\nFetching files from DB…")
+
+    try:
+        from database.ia_filterdb import Media, Media2, unpack_new_file_id
+        from plugins.movie_index import enrich_file
+
+        processed = skipped = errors = 0
+
+        async def _process_collection(col_class, max_docs):
+            nonlocal processed, skipped, errors
+            cursor = col_class.find({})
+            async for doc in cursor:
+                if max_docs and processed >= max_docs:
+                    return
+                try:
+                    fid_raw = doc.file_id if hasattr(doc, 'file_id') else doc.get('_id', '')
+                    fname   = doc.file_name if hasattr(doc, 'file_name') else doc.get('file_name', '')
+                    fsize   = doc.file_size if hasattr(doc, 'file_size') else doc.get('file_size', 0)
+                    cap_raw = doc.caption if hasattr(doc, 'caption') else doc.get('caption', '')
+                    caption = cap_raw or ''
+
+                    # unpack to canonical file_id
+                    try:
+                        file_id, _ = unpack_new_file_id(str(fid_raw))
+                    except Exception:
+                        file_id = str(fid_raw)
+
+                    await enrich_file(
+                        file_id         = file_id,
+                        file_name       = fname or '',
+                        file_size       = fsize or 0,
+                        caption         = caption,
+                        indexer_user_id = None,
+                    )
+                    processed += 1
+
+                    if processed % 50 == 0:
+                        await status.edit_text(
+                            f"⏳ <b>Backfill running…</b>\n"
+                            f"✅ Processed: <code>{processed}</code>\n"
+                            f"❌ Errors: <code>{errors}</code>"
+                        )
+                    await asyncio.sleep(0.05)   # avoid hammering TMDB
+
+                except Exception as e:
+                    errors += 1
+                    LOGGER.error(f"backfill error on {fid_raw}: {e}")
+
+        await _process_collection(Media, limit)
+        if MULTIPLE_DB and (not limit or processed < limit):
+            remaining = (limit - processed) if limit else 0
+            await _process_collection(Media2, remaining)
+
+        await status.edit_text(
+            f"✅ <b>Backfill complete!</b>\n\n"
+            f"✅ Enriched: <code>{processed}</code>\n"
+            f"❌ Errors: <code>{errors}</code>\n\n"
+            f"Series groups and metadata are now populated.\n"
+            f"Use /autopost now to post the first preview."
+        )
+
+    except Exception as e:
+        await status.edit_text(f"❌ Backfill failed: <code>{e}</code>")
+        LOGGER.error(f"backfill command error: {e}")
